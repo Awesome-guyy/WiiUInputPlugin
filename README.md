@@ -6,6 +6,6 @@ This project was made almost entirely with AI usage, but is tested on real hardw
 # Credits
 awesome - Main owner/creator of the plugin.
 
-capitalistspz - Creator of gamepadtopro, based on their plugin. https://github.com/capitalistspz/gamepadtopro
+capitalistspz - Creator of gamepadtopro, this plugin based on their plugin. https://github.com/capitalistspz/gamepadtopro
 
 # MIT License.
