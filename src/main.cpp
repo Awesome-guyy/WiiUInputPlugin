@@ -4,26 +4,45 @@
 #include <cstdint>
 
 WUPS_PLUGIN_NAME("WiiUInputPlugin");
-WUPS_PLUGIN_DESCRIPTION("Classic Controller to sideways Wii Remote (proof of concept)");
-WUPS_PLUGIN_VERSION("v0.2.0");
+WUPS_PLUGIN_DESCRIPTION("Classic Controller to sideways Wii Remote. Based on gamepadtopro by capitalistspz");
+WUPS_PLUGIN_VERSION("v0.3.0");
 WUPS_PLUGIN_AUTHOR("awesome, capitalistspz");
 WUPS_PLUGIN_LICENSE("MIT");
 
 static uint32_t prevHold[7] = {};
 
+constexpr float STICK_THRESHOLD = 0.5f;
+
+static uint32_t StickToDpad(float x, float y) {
+    uint32_t out = 0;
+    if (y >  STICK_THRESHOLD) out |= WPAD_BUTTON_RIGHT; // stick up
+    if (y < -STICK_THRESHOLD) out |= WPAD_BUTTON_LEFT;  // stick down
+    if (x < -STICK_THRESHOLD) out |= WPAD_BUTTON_UP;    // stick left
+    if (x >  STICK_THRESHOLD) out |= WPAD_BUTTON_DOWN;  // stick right
+    return out;
+}
+
 static uint32_t ConvertHold(const KPADStatus &k) {
     const uint32_t c = k.classic.hold;
     uint32_t out = k.hold & (WPAD_BUTTON_PLUS | WPAD_BUTTON_MINUS | WPAD_BUTTON_HOME);
 
-    // Sideways, d-pad on the left: screen direction -> raw remote bit
+    // D-pad, sideways
     if (c & WPAD_CLASSIC_BUTTON_UP)    out |= WPAD_BUTTON_RIGHT;
     if (c & WPAD_CLASSIC_BUTTON_DOWN)  out |= WPAD_BUTTON_LEFT;
     if (c & WPAD_CLASSIC_BUTTON_LEFT)  out |= WPAD_BUTTON_UP;
     if (c & WPAD_CLASSIC_BUTTON_RIGHT) out |= WPAD_BUTTON_DOWN;
+
+    // Face buttons
+    if (c & (WPAD_CLASSIC_BUTTON_A | WPAD_CLASSIC_BUTTON_B)) out |= WPAD_BUTTON_2;
+    if (c & (WPAD_CLASSIC_BUTTON_X | WPAD_CLASSIC_BUTTON_Y)) out |= WPAD_BUTTON_1;
+
+    // Plus / Minus
     if (c & WPAD_CLASSIC_BUTTON_PLUS)  out |= WPAD_BUTTON_PLUS;
     if (c & WPAD_CLASSIC_BUTTON_MINUS) out |= WPAD_BUTTON_MINUS;
-    if (c & (WPAD_CLASSIC_BUTTON_A | WPAD_CLASSIC_BUTTON_B)) out |= WPAD_BUTTON_2; // jump
-    if (c & (WPAD_CLASSIC_BUTTON_X | WPAD_CLASSIC_BUTTON_Y)) out |= WPAD_BUTTON_1; // run
+
+    // Left stick as D-pad
+    out |= StickToDpad(k.classic.leftStick.x, k.classic.leftStick.y);
+
     return out;
 }
 
