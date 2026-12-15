@@ -5,7 +5,7 @@
 
 WUPS_PLUGIN_NAME("WiiUInputPlugin");
 WUPS_PLUGIN_DESCRIPTION("Classic Controller to sideways Wii Remote. Based on gamepadtopro by capitalistspz");
-WUPS_PLUGIN_VERSION("v0.3.0");
+WUPS_PLUGIN_VERSION("v0.4.0");
 WUPS_PLUGIN_AUTHOR("awesome, capitalistspz");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -32,9 +32,11 @@ static uint32_t ConvertHold(const KPADStatus &k) {
     if (c & WPAD_CLASSIC_BUTTON_LEFT)  out |= WPAD_BUTTON_UP;
     if (c & WPAD_CLASSIC_BUTTON_RIGHT) out |= WPAD_BUTTON_DOWN;
 
-    // Face buttons
-    if (c & (WPAD_CLASSIC_BUTTON_A | WPAD_CLASSIC_BUTTON_B)) out |= WPAD_BUTTON_2;
-    if (c & (WPAD_CLASSIC_BUTTON_X | WPAD_CLASSIC_BUTTON_Y)) out |= WPAD_BUTTON_1;
+       // Face buttons
+    if (c & WPAD_CLASSIC_BUTTON_A) out |= WPAD_BUTTON_2;
+    if (c & WPAD_CLASSIC_BUTTON_B) out |= WPAD_BUTTON_1;
+    if (c & WPAD_CLASSIC_BUTTON_X) out |= WPAD_BUTTON_A;
+    if (c & WPAD_CLASSIC_BUTTON_Y) out |= WPAD_BUTTON_B;
 
     // Plus / Minus
     if (c & WPAD_CLASSIC_BUTTON_PLUS)  out |= WPAD_BUTTON_PLUS;
