@@ -1,4 +1,6 @@
 # WiiU Input Plugin
+![Project Logo](WiiUInputPluginLogo.png)
+
 This plugin allows you to use certain controllers (like a Classic Controller) as another one, like a Sideways Wii Remote. Other controller support is planned for the future.
 
 **THIS IS STILL EARLY IN DEVELOPMENT!** It is not fully finished and may have bugs.
