@@ -7,8 +7,8 @@
 #include <string_view>
 
 WUPS_PLUGIN_NAME("WiiUInputPlugin");
-WUPS_PLUGIN_DESCRIPTION("Classic Controller to sideways Wii Remote. Based on gamepadtopro by capitalistspz");
-WUPS_PLUGIN_VERSION("v0.5.0");
+WUPS_PLUGIN_DESCRIPTION("Classic Controller and Nunchuk to sideways Wii Remote. Based on gamepadtopro by capitalistspz");
+WUPS_PLUGIN_VERSION("v0.6.0");
 WUPS_PLUGIN_AUTHOR("awesome, capitalistspz");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -17,10 +17,12 @@ WUPS_USE_STORAGE("WiiUInputPlugin");
 
 #define ENABLE_CONFIG_ID   "enabled"
 #define REMAP_CONFIG_ID    "ccremap"
+#define NUNCHUK_CONFIG_ID  "ncremap"
 
 // Settings (saved between sessions)
 static bool pluginEnabled = true;
 static bool ccRemapEnabled = true;
+static bool nunchukEnabled = true;
 
 // While the config menu is open, pass real input through so the menu navigates normally
 static bool configMenuOpen = false;
@@ -30,9 +32,10 @@ static uint32_t prevHold[7] = {};
 constexpr float STICK_THRESHOLD = 0.5f;
 
 static bool ShouldConvert() {
-    return pluginEnabled && ccRemapEnabled && !configMenuOpen;
+    return pluginEnabled && !configMenuOpen;
 }
 
+// Stick -> sideways D-pad bits
 static uint32_t StickToDpad(float x, float y) {
     uint32_t out = 0;
     if (y >  STICK_THRESHOLD) out |= WPAD_BUTTON_RIGHT; // stick up
@@ -42,7 +45,7 @@ static uint32_t StickToDpad(float x, float y) {
     return out;
 }
 
-static uint32_t ConvertHold(const KPADStatus &k) {
+static uint32_t ConvertClassic(const KPADStatus &k) {
     const uint32_t c = k.classic.hold;
     uint32_t out = k.hold & (WPAD_BUTTON_PLUS | WPAD_BUTTON_MINUS | WPAD_BUTTON_HOME);
 
@@ -68,6 +71,24 @@ static uint32_t ConvertHold(const KPADStatus &k) {
     return out;
 }
 
+static uint32_t ConvertNunchuk(const KPADStatus &k) {
+    const uint32_t h = k.hold;   // remote buttons, plus C and Z from the Nunchuk
+    uint32_t out = h & (WPAD_BUTTON_PLUS | WPAD_BUTTON_MINUS | WPAD_BUTTON_HOME);
+
+    // Remote A/B -> 2/1
+    if (h & WPAD_BUTTON_A) out |= WPAD_BUTTON_2;
+    if (h & WPAD_BUTTON_B) out |= WPAD_BUTTON_1;
+
+    // Nunchuk C/Z -> A/B
+    if (h & WPAD_BUTTON_C) out |= WPAD_BUTTON_A;
+    if (h & WPAD_BUTTON_Z) out |= WPAD_BUTTON_B;
+
+    // Nunchuk stick as sideways D-pad
+    out |= StickToDpad(k.nunchuk.stick.x, k.nunchuk.stick.y);
+
+    return out;
+}
+
 // ---- Config menu ----
 
 void boolItemChanged(ConfigItemBoolean *item, bool newValue) {
@@ -77,6 +98,10 @@ void boolItemChanged(ConfigItemBoolean *item, bool newValue) {
     }
     if (std::string_view(REMAP_CONFIG_ID) == item->identifier) {
         ccRemapEnabled = newValue;
+        WUPSStorageAPI::Store(item->identifier, newValue);
+    }
+    if (std::string_view(NUNCHUK_CONFIG_ID) == item->identifier) {
+        nunchukEnabled = newValue;
         WUPSStorageAPI::Store(item->identifier, newValue);
     }
 }
@@ -92,6 +117,10 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 
         root.add(WUPSConfigItemBoolean::Create(REMAP_CONFIG_ID, "Classic Controller Remapping",
                                                true, ccRemapEnabled,
+                                               &boolItemChanged));
+
+        root.add(WUPSConfigItemBoolean::Create(NUNCHUK_CONFIG_ID, "Nunchuk Remapping",
+                                               true, nunchukEnabled,
                                                &boolItemChanged));
     } catch (std::exception &e) {
         return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;
@@ -111,6 +140,7 @@ INITIALIZE_PLUGIN() {
 
     WUPSStorageAPI::GetOrStoreDefault(ENABLE_CONFIG_ID, pluginEnabled, true);
     WUPSStorageAPI::GetOrStoreDefault(REMAP_CONFIG_ID, ccRemapEnabled, true);
+    WUPSStorageAPI::GetOrStoreDefault(NUNCHUK_CONFIG_ID, nunchukEnabled, true);
     WUPSStorageAPI::SaveStorage();
 }
 
@@ -122,8 +152,15 @@ DECL_FUNCTION(int32_t, KPADReadEx, KPADChan chan, KPADStatus *data, uint32_t siz
 
     uint32_t prev = prevHold[chan];
     for (int i = n - 1; i >= 0; --i) {          // oldest to newest
-        if (data[i].extensionType != WPAD_EXT_CLASSIC) continue;
-        uint32_t hold = ConvertHold(data[i]);
+        uint32_t hold;
+        if (ccRemapEnabled && data[i].extensionType == WPAD_EXT_CLASSIC) {
+            hold = ConvertClassic(data[i]);
+        } else if (nunchukEnabled && data[i].extensionType == WPAD_EXT_NUNCHUK) {
+            hold = ConvertNunchuk(data[i]);
+        } else {
+            continue;
+        }
+
         data[i].hold    = hold;
         data[i].trigger = hold & ~prev;
         data[i].release = ~hold & prev;
