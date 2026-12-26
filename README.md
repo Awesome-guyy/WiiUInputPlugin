@@ -50,6 +50,17 @@ Set **GamePad as** in the plugin settings. It is off by default.
 - As a Sideways Remote, tilting the GamePad works like tilting the remote (experimental).
 - Don't use the original gamepadtopro plugin at the same time.
 
+# Using another controller as the GamePad (very experimental)
+Set **Pro Controller as** or **Wii Remote + Nunchuk as** to **GamePad (experimental)**. This is new and mostly untested, and may not work at all in some games.
+
+- Keep the real GamePad turned on. It keeps working at the same time, so you can still use its touch screen.
+- Only the first matching controller is used, and it stops controlling anything else in the game.
+- A Wii Remote needs MotionPlus (built into the Wii Remote Plus) for gyro. Without it, only the buttons and stick work.
+- When the gyro turns on, keep the remote still for a moment. Point it at the TV like normal.
+- In games that don't use other controllers themselves, it takes about 5 seconds to start working.
+- There is no rumble, and no right stick on the Wii Remote + Nunchuk.
+- The Wii Remote + Nunchuk uses the same buttons as in Pro Controller mode by default. `Layouts/Splatoon.ini` has buttons made for Splatoon.
+
 # Custom button layouts
 Layouts are `.ini` text files in `sd:/WiiUInputPlugin/Layouts/`. Copy [`Example.ini`](Layouts/Example.ini), which lists every button, then choose your file under **Button layout** in the plugin settings.
 

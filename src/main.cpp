@@ -11,7 +11,9 @@
 #include <coreinit/title.h>
 #include <dirent.h>
 #include <strings.h>
+#include <malloc.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -24,7 +26,7 @@
 
 WUPS_PLUGIN_NAME("WiiUInputPlugin");
 WUPS_PLUGIN_DESCRIPTION("Use a Classic Controller, Nunchuk or the GamePad as another controller. Based on gamepadtopro by capitalistspz");
-WUPS_PLUGIN_VERSION("v1.1.0");
+WUPS_PLUGIN_VERSION("v1.2.0");
 WUPS_PLUGIN_AUTHOR("awesome, capitalistspz");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -37,16 +39,18 @@ WUPS_USE_STORAGE("WiiUInputPlugin");
 #define LAYOUT_CONFIG_ID  "layout"
 #define GPMODE_CONFIG_ID  "gpmode"
 #define GPSLOT_CONFIG_ID  "gpslot"
+#define PROMODE_CONFIG_ID "promode"
 
 #define LAYOUT_FOLDER "fs:/vol/external01/WiiUInputPlugin/Layouts/"
 
-// What a controller acts as (MODE_CLASSIC is only offered for the GamePad)
-enum Mode { MODE_OFF = 0, MODE_SIDEWAYS = 1, MODE_PRO = 2, MODE_CLASSIC = 3 };
+// What a controller acts as. Not every controller offers every mode, see the lists for the config menu.
+enum Mode { MODE_OFF = 0, MODE_SIDEWAYS = 1, MODE_PRO = 2, MODE_CLASSIC = 3, MODE_GAMEPAD = 4 };
 
 // Settings (saved between sessions)
 static bool pluginEnabled = true;
 static int  ccMode = MODE_SIDEWAYS;   // Classic Controller
 static int  ncMode = MODE_SIDEWAYS;   // Wii Remote + Nunchuk
+static int  proMode = MODE_OFF;       // Pro Controller
 static int  gpMode = MODE_OFF;        // GamePad
 static int  gpSlot = 1;               // controller slot the GamePad takes over, from 1
 static std::string layoutFile;        // file name inside LAYOUT_FOLDER, empty = built-in
@@ -68,6 +72,30 @@ static uint64_t titleId = 0;
 static uint32_t prevGamepadHold = 0;
 static VPADStatus lastGamepad = {};                 // newest sample
 static WPADDataFormat gamepadFormat = WPAD_FMT_CORE; // format the game asked for
+
+// State of the controller that acts as the GamePad
+struct SourceState {
+    uint32_t hold;              // already converted to GamePad buttons
+    float lx, ly, rx, ry;
+    bool hasMotion;             // the fields below are only valid if this is set
+    KPADVec3D acc;
+    float accMagnitude, accVariation;
+    KPADMplsGyroStatus gyro;
+};
+static SourceState source = {};
+static int sourceChan = -1;             // its channel, -1 = none connected
+static uint32_t prevMergedHold = 0;
+static bool resyncMergedHold = true;    // take over what is held without reporting new presses
+
+static bool kpadReady = false;          // has anyone started the controller library in this game?
+static OSTime gameStartTime = 0;
+static int gyroChan = -1;               // channel this plugin turned MotionPlus on for
+static int gyroAttempts = 0;
+static OSTime lastGyroAttempt = 0;
+
+constexpr uint32_t KPAD_WAIT_MS = 5000;         // time a game gets to start the library itself
+constexpr uint32_t GYRO_RETRY_MS = 3000;
+constexpr int GYRO_MAX_ATTEMPTS = 3;            // each one interrupts input for a moment
 
 constexpr float STICK_THRESHOLD = 0.5f;
 
@@ -304,7 +332,7 @@ static uint32_t GamepadHold(const VPADStatus &v) {
 
 // Some versions of wut misspell this field, so accept both names
 template<typename T>
-static const auto &GamepadMotion(const T &v) {
+static auto &GamepadMotion(T &v) {
     if constexpr (requires { v.accelerometer; }) {
         return v.accelerometer;
     } else {
@@ -409,12 +437,102 @@ static void WriteRawGamepadSample(void *buffer, const VPADStatus &v) {
     core->error = 0;
 }
 
+// ---- Other controllers as the GamePad (experimental) ----
+
+static bool SourceWanted() {
+    return (proMode == MODE_GAMEPAD || ncMode == MODE_GAMEPAD) && ShouldConvert() && IsGame(titleId);
+}
+
+// Is this controller hidden from the game because it acts as the GamePad?
+static bool IsSourceChan(int chan) {
+    return chan == sourceChan && SourceWanted();
+}
+
+static bool IsSourceExtension(uint8_t ext) {
+    return (ext == WPAD_EXT_PRO_CONTROLLER && proMode == MODE_GAMEPAD) || (IsNunchuk(ext) && ncMode == MODE_GAMEPAD);
+}
+
+static bool MsPassedSince(OSTime start, uint32_t ms) {
+    return OSGetSystemTime() - start >= (OSTime) OSMillisecondsToTicks(ms);
+}
+
+static uint32_t GamepadStickEmulation(float lx, float ly, float rx, float ry) {
+    uint32_t v = 0;
+    if (lx < -STICK_THRESHOLD) v |= VPAD_STICK_L_EMULATION_LEFT;
+    if (lx >  STICK_THRESHOLD) v |= VPAD_STICK_L_EMULATION_RIGHT;
+    if (ly < -STICK_THRESHOLD) v |= VPAD_STICK_L_EMULATION_DOWN;
+    if (ly >  STICK_THRESHOLD) v |= VPAD_STICK_L_EMULATION_UP;
+    if (rx < -STICK_THRESHOLD) v |= VPAD_STICK_R_EMULATION_LEFT;
+    if (rx >  STICK_THRESHOLD) v |= VPAD_STICK_R_EMULATION_RIGHT;
+    if (ry < -STICK_THRESHOLD) v |= VPAD_STICK_R_EMULATION_DOWN;
+    if (ry >  STICK_THRESHOLD) v |= VPAD_STICK_R_EMULATION_UP;
+    return v;
+}
+
+static SourceState SourceFromSample(const KPADStatus &k) {
+    SourceState s = {};
+    if (k.extensionType == WPAD_EXT_PRO_CONTROLLER) {
+        s.hold = LayoutConvert(LAYOUT_PRO_GAMEPAD, k.pro.hold);
+        if (k.pro.hold & WPAD_PRO_BUTTON_HOME) s.hold |= VPAD_BUTTON_HOME;
+        s.lx = k.pro.leftStick.x;
+        s.ly = k.pro.leftStick.y;
+        s.rx = k.pro.rightStick.x;
+        s.ry = k.pro.rightStick.y;
+    } else {
+        s.hold = LayoutConvert(LAYOUT_NUNCHUK_GAMEPAD, k.hold);
+        if (k.hold & WPAD_BUTTON_HOME) s.hold |= VPAD_BUTTON_HOME;
+        s.lx = k.nunchuk.stick.x;
+        s.ly = k.nunchuk.stick.y;
+    }
+    s.hold |= GamepadStickEmulation(s.lx, s.ly, s.rx, s.ry);
+
+    // Pointing the remote at the TV equals holding the GamePad flat with its top edge towards the TV.
+    // Both use the same axes and units then, so the values can be copied as they are.
+    if (k.extensionType == WPAD_EXT_MPLUS_NUNCHUK) {
+        s.hasMotion    = true;
+        s.acc          = k.acc;
+        s.accMagnitude = k.accMagnitude;
+        s.accVariation = k.accVariation;
+        s.gyro         = k.mplus;
+    }
+    return s;
+}
+
+// Games made for the GamePad never turn on MotionPlus, so do it for them
+static void EnableGyro(int chan) {
+    if (gyroAttempts >= GYRO_MAX_ATTEMPTS) return;     // probably a remote without MotionPlus
+    if (gyroAttempts > 0 && !MsPassedSince(lastGyroAttempt, GYRO_RETRY_MS)) return;
+
+    // Without this memory the library does not calculate any gyro data. It is kept for later games.
+    static void *workArea = nullptr;
+    if (!workArea) workArea = memalign(0x40, KPADGetMplsWorkSize());
+    if (!workArea) return;
+    if (gyroChan < 0) KPADSetMplsWorkarea(workArea);
+
+    KPADEnableMpls((KPADChan) chan, WPAD_MPLS_MODE_MPLS_NUNCHUK);
+    gyroChan = chan;
+    lastGyroAttempt = OSGetSystemTime();
+    ++gyroAttempts;
+}
+
 // ---- Config menu ----
 
 static const WUPSConfigItemMultipleValues::ValuePair kModeValues[] = {
     {MODE_OFF,      "None"},
     {MODE_SIDEWAYS, "Sideways Remote"},
     {MODE_PRO,      "Pro Controller"},
+};
+
+static const WUPSConfigItemMultipleValues::ValuePair kNunchukModeValues[] = {
+    {MODE_OFF,      "None"},
+    {MODE_SIDEWAYS, "Sideways Remote"},
+    {MODE_PRO,      "Pro Controller"},
+    {MODE_GAMEPAD,  "GamePad (experimental)"},
+};
+
+static const WUPSConfigItemMultipleValues::ValuePair kProModeValues[] = {
+    {MODE_OFF,      "None"},
+    {MODE_GAMEPAD,  "GamePad (experimental)"},
 };
 
 static const WUPSConfigItemMultipleValues::ValuePair kGamepadModeValues[] = {
@@ -477,6 +595,10 @@ void modeItemChanged(ConfigItemMultipleValues *item, uint32_t newValue) {
         ncMode = (int) newValue;
         WUPSStorageAPI::Store(item->identifier, ncMode);
     }
+    if (std::string_view(PROMODE_CONFIG_ID) == item->identifier) {
+        proMode = (int) newValue;
+        WUPSStorageAPI::Store(item->identifier, proMode);
+    }
     if (std::string_view(GPMODE_CONFIG_ID) == item->identifier) {
         gpMode = (int) newValue;
         prevGamepadHold = 0;
@@ -507,7 +629,12 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(
                 NCMODE_CONFIG_ID, "Wii Remote + Nunchuk as",
                 (int32_t) MODE_SIDEWAYS, (int32_t) ncMode,
-                kModeValues, &modeItemChanged));
+                kNunchukModeValues, &modeItemChanged));
+
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue(
+                PROMODE_CONFIG_ID, "Pro Controller as",
+                (int32_t) MODE_OFF, (int32_t) proMode,
+                kProModeValues, &modeItemChanged));
 
         root.add(WUPSConfigItemMultipleValues::CreateFromValue(
                 GPMODE_CONFIG_ID, "GamePad as",
@@ -549,6 +676,15 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 void ConfigMenuClosedCallback() {
     WUPSStorageAPI::SaveStorage();
     LoadLayout();   // also picks up edits to the file
+
+    // The controllers or their modes may have changed, so look for the GamePad replacement again
+    if (gyroChan >= 0 && (ncMode != MODE_GAMEPAD || !pluginEnabled)) {
+        KPADDisableMpls((KPADChan) gyroChan);
+        gyroChan = -1;
+    }
+    sourceChan = -1;
+    gyroAttempts = 0;
+    resyncMergedHold = true;
     configMenuOpen = false;
 }
 
@@ -559,6 +695,7 @@ INITIALIZE_PLUGIN() {
     WUPSStorageAPI::GetOrStoreDefault(ENABLE_CONFIG_ID, pluginEnabled, true);
     WUPSStorageAPI::GetOrStoreDefault(CCMODE_CONFIG_ID, ccMode, (int) MODE_SIDEWAYS);
     WUPSStorageAPI::GetOrStoreDefault(NCMODE_CONFIG_ID, ncMode, (int) MODE_SIDEWAYS);
+    WUPSStorageAPI::GetOrStoreDefault(PROMODE_CONFIG_ID, proMode, (int) MODE_OFF);
     WUPSStorageAPI::GetOrStoreDefault(GPMODE_CONFIG_ID, gpMode, (int) MODE_OFF);
     WUPSStorageAPI::GetOrStoreDefault(GPSLOT_CONFIG_ID, gpSlot, 1);
     gpSlot = std::clamp(gpSlot, 1, 7);
@@ -576,6 +713,14 @@ ON_APPLICATION_START() {
     prevGamepadHold = 0;
     memset(&lastGamepad, 0, sizeof(lastGamepad));
     titleId = OSGetTitleID();
+
+    source = {};
+    sourceChan = -1;
+    resyncMergedHold = true;
+    kpadReady = false;
+    gameStartTime = OSGetSystemTime();
+    gyroChan = -1;
+    gyroAttempts = 0;
     ForgetForcedFormats();
     LoadLayout();
 }
@@ -587,18 +732,34 @@ ON_APPLICATION_REQUESTS_EXIT() {
 
 // ---- Hooks ----
 
-// While the GamePad acts as another controller, the game must not see it as a GamePad too
-DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t count, VPADReadError *outError) {
-    if (chan == VPAD_CHAN_0 && GamepadConverted()) {
-        if (buffers) memset(buffers, 0, sizeof(VPADStatus) * count);
-        if (outError) *outError = VPAD_READ_NO_SAMPLES;
-        return 0;
-    }
+// The original function, needed by hooks that come before the VPADRead hook
+extern int32_t (*real_VPADRead)(VPADChan, VPADStatus *, uint32_t, VPADReadError *) __attribute__((section(".data")));
 
-    const int32_t n = real_VPADRead(chan, buffers, count, outError);
-    // Track what is held in the config menu, so it is not seen as a new press once it closes
-    if (configMenuOpen && chan == VPAD_CHAN_0 && buffers && n > 0) prevGamepadHold = GamepadHold(buffers[0]);
-    return n;
+// Remember that the game has started the controller library (KPADInit goes through this too)
+DECL_FUNCTION(void, KPADInitEx, KPADUnifiedWpadStatus *buffer, uint32_t count) {
+    real_KPADInitEx(buffer, count);
+    kpadReady = true;
+}
+
+// Games use these to re-center the gyro
+DECL_FUNCTION(void, VPADSetGyroAngle, VPADChan chan, float ax, float ay, float az) {
+    real_VPADSetGyroAngle(chan, ax, ay, az);
+    if (chan == VPAD_CHAN_0 && source.hasMotion && SourceWanted()) KPADSetMplsAngle((KPADChan) sourceChan, ax, ay, az);
+}
+
+DECL_FUNCTION(void, VPADSetGyroDirection, VPADChan chan, VPADDirection *dir) {
+    real_VPADSetGyroDirection(chan, dir);
+    if (chan == VPAD_CHAN_0 && dir && source.hasMotion && SourceWanted()) {
+        KPADBase3D base;
+        static_assert(sizeof(base) == sizeof(*dir));
+        memcpy(&base, dir, sizeof(base));
+        KPADSetMplsDirection((KPADChan) sourceChan, &base);
+    }
+}
+
+DECL_FUNCTION(void, VPADSetGyroDirectionMag, VPADChan chan, float mag) {
+    real_VPADSetGyroDirectionMag(chan, mag);
+    if (chan == VPAD_CHAN_0 && source.hasMotion && SourceWanted()) KPADSetMplsDirectionMag((KPADChan) sourceChan, mag);
 }
 
 // Pro mode: tell the game a Pro Controller is attached instead of the real extension
@@ -681,6 +842,13 @@ static int32_t ReadGamepad(KPADStatus *data, uint32_t size, KPADError *err) {
 DECL_FUNCTION(int32_t, KPADReadEx, KPADChan chan, KPADStatus *data, uint32_t size, KPADError *err) {
     if (IsGamepadChan(chan)) return ReadGamepad(data, size, err);
 
+    // This controller acts as the GamePad. Only hidden here: the controller library itself uses
+    // WPADProbe and WPADRead, so faking those could cut off this plugin's own input.
+    if (IsSourceChan(chan)) {
+        if (err) *err = KPAD_ERROR_NO_SAMPLES;
+        return 0;
+    }
+
     int32_t n = real_KPADReadEx(chan, data, size, err);
     if (n <= 0 || chan < 0 || chan > 6) return n;
 
@@ -712,6 +880,140 @@ DECL_FUNCTION(int32_t, KPADReadEx, KPADChan chan, KPADStatus *data, uint32_t siz
             prevP = 0;
         }
     }
+    return n;
+}
+
+// Finds the controller that acts as the GamePad and reads its newest state into "source".
+// Leaves sourceChan at -1 if there is none.
+static void UpdateSource() {
+    // The game may read the GamePad from several threads. Whoever comes second uses the last state.
+    static std::atomic_flag busy = ATOMIC_FLAG_INIT;
+    if (busy.test_and_set()) return;
+
+    if (!kpadReady && MsPassedSince(gameStartTime, KPAD_WAIT_MS)) {
+        KPADInit();
+        kpadReady = true;
+    }
+
+    if (kpadReady) {
+        if (proMode == MODE_GAMEPAD && !WPADIsEnabledURC()) WPADEnableURCC(TRUE);
+
+        // Keep the current controller while it is connected, otherwise take the first one that fits
+        auto fits = [](int chan) {
+            WPADExtensionType ext;
+            return !IsGamepadChan(chan) && real_WPADProbe((WPADChan) chan, &ext) == 0 && IsSourceExtension(ext);
+        };
+        if (sourceChan < 0 || !fits(sourceChan)) {
+            source = {};
+            sourceChan = -1;
+            for (int chan = 0; chan <= 6 && sourceChan < 0; ++chan) {
+                if (fits(chan)) sourceChan = chan;
+            }
+        }
+
+        if (sourceChan >= 0) {
+            static KPADStatus samples[16];      // too big for some games' stacks
+            KPADError err = KPAD_ERROR_OK;
+            const int32_t n = real_KPADReadEx((KPADChan) sourceChan, samples, std::size(samples), &err);
+            // No new sample just means that nothing changed
+            if (n > 0 && IsSourceExtension(samples[0].extensionType)) {
+                source = SourceFromSample(samples[0]);
+                if (source.hasMotion) {
+                    gyroAttempts = 0;
+                } else if (samples[0].extensionType == WPAD_EXT_NUNCHUK) {
+                    EnableGyro(sourceChan);
+                }
+            }
+        }
+    }
+    busy.clear();
+}
+
+// Adds the controller's input to GamePad samples. The real GamePad keeps working, including its touch screen.
+static void MergeSource(VPADStatus *buffers, int n) {
+    const SourceState s = source;
+
+    // In "loose" mode (the default) games expect every sample to have the same buttons
+    const bool loose = VPADGetButtonProcMode(VPAD_CHAN_0) == VPAD_BUTTON_PROC_MODE_LOOSE;
+    const uint32_t newestHold = buffers[0].hold;
+    const uint32_t before = prevMergedHold;
+
+    for (int i = n - 1; i >= 0; --i) {          // oldest to newest
+        VPADStatus &v = buffers[i];
+        const uint32_t hold = (loose ? newestHold : v.hold) | s.hold;
+        uint32_t prev = loose ? before : prevMergedHold;
+        if (resyncMergedHold) prev = hold;
+
+        const uint32_t repeat = v.trigger & VPAD_BUTTON_REPEAT;
+        v.hold    = hold;
+        v.trigger = (hold & ~prev & ~VPAD_BUTTON_REPEAT) | repeat;
+        v.release = ~hold & prev & ~VPAD_BUTTON_REPEAT;
+        prevMergedHold = hold;
+
+        // Whichever stick is pushed further wins
+        if (s.lx * s.lx + s.ly * s.ly > v.leftStick.x * v.leftStick.x + v.leftStick.y * v.leftStick.y) {
+            v.leftStick = {s.lx, s.ly};
+        }
+        if (s.rx * s.rx + s.ry * s.ry > v.rightStick.x * v.rightStick.x + v.rightStick.y * v.rightStick.y) {
+            v.rightStick = {s.rx, s.ry};
+        }
+
+        if (s.hasMotion) {
+            auto &motion = GamepadMotion(v);
+            motion.acc = {s.acc.x, s.acc.y, s.acc.z};
+            motion.magnitude = s.accMagnitude;
+            motion.variation = s.accVariation;
+            v.gyro  = {s.gyro.vel.x, s.gyro.vel.y, s.gyro.vel.z};
+            v.angle = {s.gyro.angles.x, s.gyro.angles.y, s.gyro.angles.z};
+            v.direction.x = {s.gyro.dir.x.x, s.gyro.dir.x.y, s.gyro.dir.x.z};
+            v.direction.y = {s.gyro.dir.y.x, s.gyro.dir.y.y, s.gyro.dir.y.z};
+            v.direction.z = {s.gyro.dir.z.x, s.gyro.dir.z.y, s.gyro.dir.z.z};
+        }
+    }
+    resyncMergedHold = false;
+}
+
+// A GamePad lying still on a table, for when the real one can't be read
+static void WriteIdleGamepad(VPADStatus &v) {
+    memset(&v, 0, sizeof(v));
+    auto &motion = GamepadMotion(v);
+    motion.acc.y = -1.0f;
+    motion.magnitude = 1.0f;
+    motion.vertical.x = 1.0f;
+    v.direction.x.x = 1.0f;
+    v.direction.y.y = 1.0f;
+    v.direction.z.z = 1.0f;
+    v.battery = 0xC0;
+}
+
+// While the GamePad acts as another controller, the game must not see it as a GamePad too
+DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t count, VPADReadError *outError) {
+    if (chan == VPAD_CHAN_0 && buffers && count > 0 && SourceWanted()) {
+        UpdateSource();
+        if (sourceChan >= 0) {
+            VPADReadError error = VPAD_READ_INVALID_CONTROLLER;
+            int32_t n = GamepadConverted() ? 0 : real_VPADRead(chan, buffers, count, &error);
+            if (n <= 0 && error == VPAD_READ_INVALID_CONTROLLER) {
+                WriteIdleGamepad(buffers[0]);
+                n = 1;
+                error = VPAD_READ_SUCCESS;
+            }
+            if (n > 0) MergeSource(buffers, n);
+            if (outError) *outError = error;
+            return n;
+        }
+        resyncMergedHold = true;
+    }
+
+    if (chan == VPAD_CHAN_0 && GamepadConverted()) {
+        if (buffers) memset(buffers, 0, sizeof(VPADStatus) * count);
+        if (outError) *outError = VPAD_READ_NO_SAMPLES;
+        return 0;
+    }
+
+    const int32_t n = real_VPADRead(chan, buffers, count, outError);
+    // Track what is held in the config menu, so it is not seen as a new press once it closes
+    if (configMenuOpen && chan == VPAD_CHAN_0 && buffers && n > 0) prevGamepadHold = GamepadHold(buffers[0]);
     return n;
 }
 
@@ -771,3 +1073,8 @@ WUPS_MUST_REPLACE(WPADControlMotor,    WUPS_LOADER_LIBRARY_PADSCORE, WPADControl
 WUPS_MUST_REPLACE(WPADGetBatteryLevel, WUPS_LOADER_LIBRARY_PADSCORE, WPADGetBatteryLevel);
 
 WUPS_MUST_REPLACE(VPADRead, WUPS_LOADER_LIBRARY_VPAD, VPADRead);
+
+WUPS_MUST_REPLACE(KPADInitEx,              WUPS_LOADER_LIBRARY_PADSCORE, KPADInitEx);
+WUPS_MUST_REPLACE(VPADSetGyroAngle,        WUPS_LOADER_LIBRARY_VPAD, VPADSetGyroAngle);
+WUPS_MUST_REPLACE(VPADSetGyroDirection,    WUPS_LOADER_LIBRARY_VPAD, VPADSetGyroDirection);
+WUPS_MUST_REPLACE(VPADSetGyroDirectionMag, WUPS_LOADER_LIBRARY_VPAD, VPADSetGyroDirectionMag);
