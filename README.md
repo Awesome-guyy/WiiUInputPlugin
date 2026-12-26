@@ -79,7 +79,7 @@ ZR = SHAKE
 # Building
 GitHub builds the plugin on every push. Open the **Actions** tab, pick the newest run and download **WiiUInputPlugin** at the bottom of the page.
 
-To build it yourself with Docker:
+Building needs wut 1.9.2 or newer. To build it yourself with Docker, which includes everything:
 ```bash
 docker build -t wiiuinputplugin-builder - < Dockerfile
 docker run --rm -v "$PWD:/project" wiiuinputplugin-builder make
