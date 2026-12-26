@@ -7,7 +7,7 @@ It is still being worked on and may have bugs.
 
 # Installation
 1. Copy `WiiUInputPlugin.wps` to `sd:/wiiu/environments/aroma/plugins/`.
-2. Optional, for custom button layouts: copy the contents of the `sdcard` folder to the root of your SD card.
+2. Optional, for custom button layouts: copy the `Layouts` folder into a folder named `WiiUInputPlugin` at the root of your SD card, so you get `sd:/WiiUInputPlugin/Layouts/Example.ini`.
 
 Open the Aroma plugin settings (L + D-pad Down + Minus on the GamePad) to choose what each controller acts as.
 
@@ -32,7 +32,7 @@ Open the Aroma plugin settings (L + D-pad Down + Minus on the GamePad) to choose
 Plus, Minus and HOME stay the same everywhere.
 
 # Custom button layouts
-Layouts are `.ini` text files in `sd:/WiiUInputPlugin/Layouts/`. Copy [`Example.ini`](sdcard/WiiUInputPlugin/Layouts/Example.ini), which lists every button, then choose your file under **Button layout** in the plugin settings.
+Layouts are `.ini` text files in `sd:/WiiUInputPlugin/Layouts/`. Copy [`Example.ini`](Layouts/Example.ini), which lists every button, then choose your file under **Button layout** in the plugin settings.
 
 ```ini
 [classic_sideways]
