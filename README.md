@@ -82,4 +82,9 @@ awesome - Main owner/creator of the plugin.
 
 capitalistspz - Creator of gamepadtopro, this plugin based on their plugin. https://github.com/capitalistspz/gamepadtopro
 
-# MIT License
+Maschell and the wiiu-env contributors - Creators of the Wii U Plugin System (WUPS), the library this plugin is built with. https://github.com/wiiu-env/WiiUPluginSystem
+
+# License
+This plugin is under the [MIT License](LICENSE).
+
+The compiled `.wps` also contains parts of WUPS, which is under the [GNU LGPL v3](licenses/WUPS-LGPL-3.0.txt) (an addition to the [GNU GPL v3](licenses/GPL-3.0.txt)). To use a different version of WUPS, change it in the `Dockerfile` and build the plugin again.

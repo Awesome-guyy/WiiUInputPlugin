@@ -25,4 +25,5 @@ jobs:
             WiiUInputPlugin.wps
             Layouts/
             LICENSE
+            licenses/
           if-no-files-found: error
