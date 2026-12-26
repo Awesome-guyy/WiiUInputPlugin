@@ -65,6 +65,15 @@ ZR = SHAKE
 - Sections are named `[controller_mode]`, for example `[gamepad_pro]` or `[nunchuk_sideways]`.
 - `SHAKE` works in the Sideways Remote modes only. It is experimental and may not work in every game.
 
+# Building
+GitHub builds the plugin on every push. Open the **Actions** tab, pick the newest run and download **WiiUInputPlugin** at the bottom of the page.
+
+To build it yourself with Docker:
+```bash
+docker build -t wiiuinputplugin-builder - < Dockerfile
+docker run --rm -v "$PWD:/project" wiiuinputplugin-builder make
+```
+
 # AI Usage
 This project was made almost entirely with AI usage. However, I do test on real hardware for each update.
 
