@@ -11,6 +11,9 @@ enum LayoutSection {
     LAYOUT_NUNCHUK_SIDEWAYS, // [nunchuk_sideways]
     LAYOUT_CLASSIC_PRO,      // [classic_pro]
     LAYOUT_NUNCHUK_PRO,      // [nunchuk_pro]
+    LAYOUT_GAMEPAD_SIDEWAYS, // [gamepad_sideways]
+    LAYOUT_GAMEPAD_PRO,      // [gamepad_pro]
+    LAYOUT_GAMEPAD_CLASSIC,  // [gamepad_classic]
     LAYOUT_SECTION_COUNT
 };
 

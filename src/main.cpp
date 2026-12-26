@@ -1,17 +1,21 @@
 #include <wups.h>
 #include <wups/config/WUPSConfigItemBoolean.h>
+#include <wups/config/WUPSConfigItemIntegerRange.h>
 #include <wups/config/WUPSConfigItemMultipleValues.h>
 #include <wups/config/WUPSConfigItemStub.h>
 #include <wups/config_api.h>
 #include <padscore/wpad.h>
 #include <padscore/kpad.h>
+#include <vpad/input.h>
 #include <coreinit/time.h>
+#include <coreinit/title.h>
 #include <dirent.h>
 #include <strings.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,8 +23,8 @@
 #include "padscore_extra.h"
 
 WUPS_PLUGIN_NAME("WiiUInputPlugin");
-WUPS_PLUGIN_DESCRIPTION("Classic Controller and Nunchuk to sideways Wii Remote or Pro Controller. Based on gamepadtopro by capitalistspz");
-WUPS_PLUGIN_VERSION("v1.0.0");
+WUPS_PLUGIN_DESCRIPTION("Use a Classic Controller, Nunchuk or the GamePad as another controller. Based on gamepadtopro by capitalistspz");
+WUPS_PLUGIN_VERSION("v1.1.0");
 WUPS_PLUGIN_AUTHOR("awesome, capitalistspz");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -31,16 +35,20 @@ WUPS_USE_STORAGE("WiiUInputPlugin");
 #define CCMODE_CONFIG_ID  "ccmode"
 #define NCMODE_CONFIG_ID  "ncmode"
 #define LAYOUT_CONFIG_ID  "layout"
+#define GPMODE_CONFIG_ID  "gpmode"
+#define GPSLOT_CONFIG_ID  "gpslot"
 
 #define LAYOUT_FOLDER "fs:/vol/external01/WiiUInputPlugin/Layouts/"
 
-// Same three choices for both devices
-enum Mode { MODE_OFF = 0, MODE_SIDEWAYS = 1, MODE_PRO = 2 };
+// What a controller acts as (MODE_CLASSIC is only offered for the GamePad)
+enum Mode { MODE_OFF = 0, MODE_SIDEWAYS = 1, MODE_PRO = 2, MODE_CLASSIC = 3 };
 
 // Settings (saved between sessions)
 static bool pluginEnabled = true;
 static int  ccMode = MODE_SIDEWAYS;   // Classic Controller
 static int  ncMode = MODE_SIDEWAYS;   // Wii Remote + Nunchuk
+static int  gpMode = MODE_OFF;        // GamePad
+static int  gpSlot = 1;               // controller slot the GamePad takes over, from 1
 static std::string layoutFile;        // file name inside LAYOUT_FOLDER, empty = built-in
 
 static int layoutResult = 0;          // what LayoutLoad returned last
@@ -55,6 +63,12 @@ static uint32_t prevProHold[7] = {};   // pro controller state
 static WPADDataFormat gameFormat[7] = {};
 static bool formatForced[7] = {};
 
+// GamePad state
+static uint64_t titleId = 0;
+static uint32_t prevGamepadHold = 0;
+static VPADStatus lastGamepad = {};                 // newest sample
+static WPADDataFormat gamepadFormat = WPAD_FMT_CORE; // format the game asked for
+
 constexpr float STICK_THRESHOLD = 0.5f;
 
 // Fake shake: how hard (in g, added to each axis) and how often it changes direction
@@ -63,6 +77,22 @@ constexpr uint32_t SHAKE_FLIP_MS = 33;
 
 static bool ShouldConvert() {
     return pluginEnabled && !configMenuOpen;
+}
+
+static bool IsGame(uint64_t id) {
+    return (id >> 32) == 0x00050000;
+}
+
+// Is the GamePad acting as another controller right now?
+static bool GamepadConverted() {
+    if (gpMode == MODE_OFF || !ShouldConvert() || !IsGame(titleId)) return false;
+    // In games without Pro Controller support the GamePad stays a GamePad
+    return gpMode != MODE_PRO || WPADIsEnabledURC();
+}
+
+// Is this the controller slot the GamePad has taken over?
+static bool IsGamepadChan(int chan) {
+    return chan == gpSlot - 1 && GamepadConverted();
 }
 
 // Games that turn on MotionPlus see these extensions under a different type
@@ -118,26 +148,33 @@ static uint32_t SidewaysFromNunchuk(const KPADStatus &k) {
          | StickToDpad(k.nunchuk.stick.x, k.nunchuk.stick.y);
 }
 
-// Makes the sample look like the remote is being shaken
-static void ApplyShake(KPADStatus &k) {
+// Makes motion data look like the remote is being shaken
+static void ShakeAcc(KPADVec3D &acc) {
     const bool flip = (OSTicksToMilliseconds(OSGetSystemTime()) / SHAKE_FLIP_MS) & 1;
     const float s = flip ? SHAKE_STRENGTH : -SHAKE_STRENGTH;
-    k.acc.x += s;
-    k.acc.y += s;
-    k.acc.z += s;
-    k.accMagnitude = sqrtf(k.acc.x * k.acc.x + k.acc.y * k.acc.y + k.acc.z * k.acc.z);
-    k.accVariation = 2.0f * SHAKE_STRENGTH;
+    acc.x += s;
+    acc.y += s;
+    acc.z += s;
 }
 
-// Rewrites the sample as a Wii Remote with nothing plugged in
-static void WriteSidewaysSample(KPADStatus &k, uint32_t hold, uint32_t prev) {
-    if (hold & LAYOUT_SHAKE) ApplyShake(k);
+// Writes the buttons of a sideways remote, and shakes it if asked to
+static void WriteRemoteButtons(KPADStatus &k, uint32_t hold, uint32_t prev) {
+    if (hold & LAYOUT_SHAKE) {
+        ShakeAcc(k.acc);
+        k.accMagnitude = sqrtf(k.acc.x * k.acc.x + k.acc.y * k.acc.y + k.acc.z * k.acc.z);
+        k.accVariation = 2.0f * SHAKE_STRENGTH;
+    }
     hold &= ~LAYOUT_SHAKE;
     prev &= ~LAYOUT_SHAKE;
 
     k.hold    = hold;
     k.trigger = hold & ~prev;
     k.release = ~hold & prev;
+}
+
+// Rewrites the sample as a Wii Remote with nothing plugged in
+static void WriteSidewaysSample(KPADStatus &k, uint32_t hold, uint32_t prev) {
+    WriteRemoteButtons(k, hold, prev);
 
     if (k.extensionType == WPAD_EXT_MPLUS_CLASSIC || k.extensionType == WPAD_EXT_MPLUS_NUNCHUK) {
         k.extensionType = WPAD_EXT_MPLUS;   // the format is already the MotionPlus one
@@ -213,12 +250,168 @@ static void WriteProSample(KPADStatus &k, const ProInput &in, uint32_t prev) {
     k.error         = KPAD_ERROR_OK;
 }
 
+// ---- GamePad ----
+
+static WPADExtensionType GamepadExtension() {
+    if (gpMode == MODE_PRO)     return WPAD_EXT_PRO_CONTROLLER;
+    if (gpMode == MODE_CLASSIC) return WPAD_EXT_CLASSIC;
+    return WPAD_EXT_CORE;
+}
+
+// The format the game asked for, if it fits the controller the GamePad acts as
+static WPADDataFormat GamepadFormat() {
+    if (gpMode == MODE_PRO) return WPAD_FMT_PRO_CONTROLLER;
+    if (gpMode == MODE_CLASSIC) {
+        const bool fits = gamepadFormat >= WPAD_FMT_CLASSIC && gamepadFormat <= WPAD_FMT_CLASSIC_ACC_DPD;
+        return fits ? gamepadFormat : WPAD_FMT_CLASSIC_ACC_DPD;
+    }
+    const bool fits = gamepadFormat <= WPAD_FMT_CORE_ACC_DPD || gamepadFormat == WPAD_FMT_CORE_ACC_DPD_FULL;
+    return fits ? gamepadFormat : WPAD_FMT_CORE_ACC_DPD;
+}
+
+// GamePad buttons -> buttons of the controller it acts as
+static uint32_t GamepadHold(const VPADStatus &v) {
+    const bool home = v.hold & VPAD_BUTTON_HOME;
+    const float lx = v.leftStick.x, ly = v.leftStick.y;
+    const float rx = v.rightStick.x, ry = v.rightStick.y;
+    uint32_t out;
+
+    switch (gpMode) {
+        case MODE_PRO:
+            out = LayoutConvert(LAYOUT_GAMEPAD_PRO, v.hold) | StickEmulation({0, lx, ly, rx, ry});
+            if (home) out |= WPAD_PRO_BUTTON_HOME;
+            return out;
+        case MODE_CLASSIC:
+            out = LayoutConvert(LAYOUT_GAMEPAD_CLASSIC, v.hold);
+            if (home) out |= WPAD_CLASSIC_BUTTON_HOME;
+            if (lx < -STICK_THRESHOLD) out |= WPAD_CLASSIC_STICK_L_EMULATION_LEFT;
+            if (lx >  STICK_THRESHOLD) out |= WPAD_CLASSIC_STICK_L_EMULATION_RIGHT;
+            if (ly < -STICK_THRESHOLD) out |= WPAD_CLASSIC_STICK_L_EMULATION_DOWN;
+            if (ly >  STICK_THRESHOLD) out |= WPAD_CLASSIC_STICK_L_EMULATION_UP;
+            if (rx < -STICK_THRESHOLD) out |= WPAD_CLASSIC_STICK_R_EMULATION_LEFT;
+            if (rx >  STICK_THRESHOLD) out |= WPAD_CLASSIC_STICK_R_EMULATION_RIGHT;
+            if (ry < -STICK_THRESHOLD) out |= WPAD_CLASSIC_STICK_R_EMULATION_DOWN;
+            if (ry >  STICK_THRESHOLD) out |= WPAD_CLASSIC_STICK_R_EMULATION_UP;
+            return out;
+        case MODE_SIDEWAYS:
+            out = LayoutConvert(LAYOUT_GAMEPAD_SIDEWAYS, v.hold) | StickToDpad(lx, ly);
+            if (home) out |= WPAD_BUTTON_HOME;
+            return out;
+        default:
+            return 0;
+    }
+}
+
+// The GamePad's motion data as a remote held sideways would measure it:
+// the remote's front points to the left, and its right side away from the player
+static KPADVec3D GamepadAccAsSideways(const VPADStatus &v) {
+    const auto &a = v.accelerometer.acc;
+    return {-a.z, a.y, a.x};
+}
+
+// Writes a GamePad sample the way KPADRead would report the controller it acts as
+static void WriteGamepadSample(KPADStatus &k, const VPADStatus &v, uint32_t hold, uint32_t prev) {
+    if (gpMode == MODE_PRO) {
+        WriteProSample(k, {hold, v.leftStick.x, v.leftStick.y, v.rightStick.x, v.rightStick.y}, prev);
+        return;
+    }
+
+    memset(&k, 0, sizeof(KPADStatus));
+    k.extensionType = GamepadExtension();
+    k.format        = GamepadFormat();
+    k.error         = KPAD_ERROR_OK;
+
+    if (gpMode == MODE_CLASSIC) {
+        k.acc.y        = -1.0f;     // a remote lying flat on a table
+        k.accMagnitude = 1.0f;
+        // Real Classic Controllers report HOME on the remote as well
+        if (hold & WPAD_CLASSIC_BUTTON_HOME) k.hold = WPAD_BUTTON_HOME;
+        const uint32_t prevCore = (prev & WPAD_CLASSIC_BUTTON_HOME) ? WPAD_BUTTON_HOME : 0;
+        k.trigger = k.hold & ~prevCore;
+        k.release = ~k.hold & prevCore;
+
+        k.classic.hold    = hold;
+        k.classic.trigger = hold & ~prev;
+        k.classic.release = ~hold & prev;
+        k.classic.leftStick.x  = v.leftStick.x;
+        k.classic.leftStick.y  = v.leftStick.y;
+        k.classic.rightStick.x = v.rightStick.x;
+        k.classic.rightStick.y = v.rightStick.y;
+        k.classic.leftTrigger  = (hold & WPAD_CLASSIC_BUTTON_L) ? 1.0f : 0.0f;
+        k.classic.rightTrigger = (hold & WPAD_CLASSIC_BUTTON_R) ? 1.0f : 0.0f;
+        return;
+    }
+
+    k.acc          = GamepadAccAsSideways(v);
+    k.accMagnitude = v.accelerometer.magnitude;
+    k.accVariation = v.accelerometer.variation;
+    WriteRemoteButtons(k, hold, prev);
+}
+
+// Stick position (-1 to 1) in the units WPADRead uses
+static int16_t RawStick(float value, int max) {
+    return (int16_t) (std::clamp(value, -1.0f, 1.0f) * (float) max);
+}
+
+static int16_t RawAcc(float g) {
+    constexpr float UNITS_PER_G = 100.0f;   // roughly what a real remote reports
+    return (int16_t) std::clamp(g * UNITS_PER_G, -512.0f, 511.0f);
+}
+
+// Same, but the way WPADRead would report it (some games use that instead of KPADRead)
+static void WriteRawGamepadSample(void *buffer, const VPADStatus &v) {
+    const uint32_t hold = GamepadHold(v);
+
+    if (gpMode == MODE_PRO) {
+        auto *w = (WPADStatusProController *) buffer;
+        memset(w, 0, sizeof(*w));
+        w->buttons = hold;
+        w->leftStick.x  = RawStick(v.leftStick.x, 2047);
+        w->leftStick.y  = RawStick(v.leftStick.y, 2047);
+        w->rightStick.x = RawStick(v.rightStick.x, 2047);
+        w->rightStick.y = RawStick(v.rightStick.y, 2047);
+    } else if (gpMode == MODE_CLASSIC) {
+        auto *w = (WPADStatusClassic *) buffer;
+        memset(w, 0, sizeof(*w));
+        if (hold & WPAD_CLASSIC_BUTTON_HOME) w->core.buttons = WPAD_BUTTON_HOME;
+        w->core.acc.y = RawAcc(-1.0f);
+        w->buttons = (uint16_t) hold;       // the stick directions above bit 15 don't exist here
+        w->leftStick.x  = RawStick(v.leftStick.x, 511);
+        w->leftStick.y  = RawStick(v.leftStick.y, 511);
+        w->rightStick.x = RawStick(v.rightStick.x, 511);
+        w->rightStick.y = RawStick(v.rightStick.y, 511);
+        w->leftTrigger  = (hold & WPAD_CLASSIC_BUTTON_L) ? 255 : 0;
+        w->rightTrigger = (hold & WPAD_CLASSIC_BUTTON_R) ? 255 : 0;
+    } else {
+        auto *w = (WPADStatus *) buffer;
+        memset(w, 0, sizeof(*w));
+        KPADVec3D acc = GamepadAccAsSideways(v);
+        if (hold & LAYOUT_SHAKE) ShakeAcc(acc);
+        w->buttons = (uint16_t) hold;       // also drops LAYOUT_SHAKE
+        w->acc.x = RawAcc(acc.x);
+        w->acc.y = RawAcc(acc.y);
+        w->acc.z = RawAcc(acc.z);
+    }
+
+    // All three start with the same core part
+    auto *core = (WPADStatus *) buffer;
+    core->extensionType = GamepadExtension();
+    core->error = 0;
+}
+
 // ---- Config menu ----
 
 static const WUPSConfigItemMultipleValues::ValuePair kModeValues[] = {
     {MODE_OFF,      "None"},
     {MODE_SIDEWAYS, "Sideways Remote"},
     {MODE_PRO,      "Pro Controller"},
+};
+
+static const WUPSConfigItemMultipleValues::ValuePair kGamepadModeValues[] = {
+    {MODE_OFF,      "None"},
+    {MODE_SIDEWAYS, "Sideways Remote"},
+    {MODE_PRO,      "Pro Controller"},
+    {MODE_CLASSIC,  "Classic Controller"},
 };
 
 // Layout choices shown in the menu. Entry 0 is the built-in layout, the rest are file names.
@@ -247,6 +440,7 @@ static void FindLayouts() {
 // Forget faked formats, the game will set its format again for the new mode
 static void ForgetForcedFormats() {
     memset(formatForced, 0, sizeof(formatForced));
+    gamepadFormat = WPAD_FMT_CORE;
 }
 
 void boolItemChanged(ConfigItemBoolean *item, bool newValue) {
@@ -273,6 +467,17 @@ void modeItemChanged(ConfigItemMultipleValues *item, uint32_t newValue) {
         ncMode = (int) newValue;
         WUPSStorageAPI::Store(item->identifier, ncMode);
     }
+    if (std::string_view(GPMODE_CONFIG_ID) == item->identifier) {
+        gpMode = (int) newValue;
+        prevGamepadHold = 0;
+        WUPSStorageAPI::Store(item->identifier, gpMode);
+    }
+}
+
+void slotItemChanged(ConfigItemIntegerRange *item, int newValue) {
+    ForgetForcedFormats();
+    gpSlot = newValue;
+    WUPSStorageAPI::Store(item->identifier, gpSlot);
 }
 
 WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle rootHandle) {
@@ -293,6 +498,15 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
                 NCMODE_CONFIG_ID, "Wii Remote + Nunchuk as",
                 (int32_t) MODE_SIDEWAYS, (int32_t) ncMode,
                 kModeValues, &modeItemChanged));
+
+        root.add(WUPSConfigItemMultipleValues::CreateFromValue(
+                GPMODE_CONFIG_ID, "GamePad as",
+                (int32_t) MODE_OFF, (int32_t) gpMode,
+                kGamepadModeValues, &modeItemChanged));
+
+        root.add(WUPSConfigItemIntegerRange::Create(
+                GPSLOT_CONFIG_ID, "GamePad controller slot",
+                1, gpSlot, 1, 7, &slotItemChanged));
 
         FindLayouts();
         std::vector<WUPSConfigItemMultipleValues::ValuePair> layoutValues;
@@ -335,6 +549,9 @@ INITIALIZE_PLUGIN() {
     WUPSStorageAPI::GetOrStoreDefault(ENABLE_CONFIG_ID, pluginEnabled, true);
     WUPSStorageAPI::GetOrStoreDefault(CCMODE_CONFIG_ID, ccMode, (int) MODE_SIDEWAYS);
     WUPSStorageAPI::GetOrStoreDefault(NCMODE_CONFIG_ID, ncMode, (int) MODE_SIDEWAYS);
+    WUPSStorageAPI::GetOrStoreDefault(GPMODE_CONFIG_ID, gpMode, (int) MODE_OFF);
+    WUPSStorageAPI::GetOrStoreDefault(GPSLOT_CONFIG_ID, gpSlot, 1);
+    gpSlot = std::clamp(gpSlot, 1, 7);
     WUPSStorageAPI::GetOrStoreDefault(LAYOUT_CONFIG_ID, layoutFile, std::string());
     WUPSStorageAPI::SaveStorage();
 
@@ -346,14 +563,41 @@ ON_APPLICATION_START() {
     configMenuOpen = false;
     memset(prevHold, 0, sizeof(prevHold));
     memset(prevProHold, 0, sizeof(prevProHold));
+    prevGamepadHold = 0;
+    memset(&lastGamepad, 0, sizeof(lastGamepad));
+    titleId = OSGetTitleID();
     ForgetForcedFormats();
     LoadLayout();
 }
 
+// Give the GamePad back while the game shuts down
+ON_APPLICATION_REQUESTS_EXIT() {
+    titleId = 0;
+}
+
 // ---- Hooks ----
+
+// While the GamePad acts as another controller, the game must not see it as a GamePad too
+DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t count, VPADReadError *outError) {
+    if (chan == VPAD_CHAN_0 && GamepadConverted()) {
+        if (buffers) memset(buffers, 0, sizeof(VPADStatus) * count);
+        if (outError) *outError = VPAD_READ_NO_SAMPLES;
+        return 0;
+    }
+
+    const int32_t n = real_VPADRead(chan, buffers, count, outError);
+    // Track what is held in the config menu, so it is not seen as a new press once it closes
+    if (configMenuOpen && chan == VPAD_CHAN_0 && buffers && n > 0) prevGamepadHold = GamepadHold(buffers[0]);
+    return n;
+}
 
 // Pro mode: tell the game a Pro Controller is attached instead of the real extension
 DECL_FUNCTION(WPADError, WPADProbe, WPADChan chan, WPADExtensionType *outExtensionType) {
+    if (IsGamepadChan(chan)) {
+        if (outExtensionType) *outExtensionType = GamepadExtension();
+        return (WPADError) 0;
+    }
+
     WPADError res = real_WPADProbe(chan, outExtensionType);
     WPADDataFormat unused;
     if (res == 0 && outExtensionType && ProSubstitute(*outExtensionType, unused)) {
@@ -364,6 +608,11 @@ DECL_FUNCTION(WPADError, WPADProbe, WPADChan chan, WPADExtensionType *outExtensi
 
 // Pro mode: the game asks for Pro format, but the hardware must keep sending the real format
 DECL_FUNCTION(WPADError, WPADSetDataFormat, WPADChan chan, WPADDataFormat fmt) {
+    if (IsGamepadChan(chan)) {
+        gamepadFormat = fmt;
+        return (WPADError) 0;
+    }
+
     if (chan >= 0 && chan <= 6) {
         if (fmt == WPAD_FMT_PRO_CONTROLLER) {
             WPADExtensionType ext;
@@ -380,13 +629,48 @@ DECL_FUNCTION(WPADError, WPADSetDataFormat, WPADChan chan, WPADDataFormat fmt) {
 }
 
 DECL_FUNCTION(WPADDataFormat, WPADGetDataFormat, WPADChan chan) {
+    if (IsGamepadChan(chan)) return GamepadFormat();
     if (ShouldConvert() && chan >= 0 && chan <= 6 && formatForced[chan]) {
         return gameFormat[chan];
     }
     return real_WPADGetDataFormat(chan);
 }
 
+// KPADReadEx for the slot the GamePad has taken over
+static int32_t ReadGamepad(KPADStatus *data, uint32_t size, KPADError *err) {
+    static VPADStatus samples[16];      // too big for some games' stacks
+    static std::mutex samplesMutex;
+
+    KPADError unused;
+    if (!err) err = &unused;
+    if (!data || size == 0) {
+        *err = KPAD_ERROR_NO_SAMPLES;
+        return 0;
+    }
+
+    auto lock = std::scoped_lock(samplesMutex);
+    VPADReadError vpadError = VPAD_READ_SUCCESS;
+    const int32_t n = real_VPADRead(VPAD_CHAN_0, samples, std::min<uint32_t>(size, std::size(samples)), &vpadError);
+    if (n <= 0 || vpadError != VPAD_READ_SUCCESS) {
+        *err = vpadError == VPAD_READ_INVALID_CONTROLLER ? KPAD_ERROR_INVALID_CONTROLLER
+             : vpadError == VPAD_READ_BUSY               ? KPAD_ERROR_BUSY
+                                                         : KPAD_ERROR_NO_SAMPLES;
+        return 0;
+    }
+
+    for (int i = n - 1; i >= 0; --i) {          // oldest to newest
+        const uint32_t hold = GamepadHold(samples[i]);
+        WriteGamepadSample(data[i], samples[i], hold, prevGamepadHold);
+        prevGamepadHold = hold;
+    }
+    lastGamepad = samples[0];
+    *err = KPAD_ERROR_OK;
+    return n;
+}
+
 DECL_FUNCTION(int32_t, KPADReadEx, KPADChan chan, KPADStatus *data, uint32_t size, KPADError *err) {
+    if (IsGamepadChan(chan)) return ReadGamepad(data, size, err);
+
     int32_t n = real_KPADReadEx(chan, data, size, err);
     if (n <= 0 || chan < 0 || chan > 6) return n;
 
@@ -426,9 +710,54 @@ DECL_FUNCTION(int32_t, KPADRead, KPADChan chan, KPADStatus *data, uint32_t size)
     return my_KPADReadEx(chan, data, size, &err);
 }
 
+// Only handles the GamePad for now, other controllers are passed through unchanged
+DECL_FUNCTION(void, WPADRead, WPADChan chan, void *buffer) {
+    if (!IsGamepadChan(chan) || !buffer) {
+        real_WPADRead(chan, buffer);
+        return;
+    }
+
+    VPADStatus sample;
+    VPADReadError vpadError = VPAD_READ_SUCCESS;
+    const int32_t n = real_VPADRead(VPAD_CHAN_0, &sample, 1, &vpadError);
+    if (n > 0 && vpadError == VPAD_READ_SUCCESS) lastGamepad = sample;
+
+    // No new sample yet just means that nothing changed, so repeat the last one
+    WriteRawGamepadSample(buffer, lastGamepad);
+    if (vpadError == VPAD_READ_INVALID_CONTROLLER) {
+        auto *core = (WPADStatus *) buffer;
+        core->extensionType = WPAD_EXT_DEV_NOT_FOUND;
+        core->error = -1;
+    }
+}
+
+DECL_FUNCTION(void, WPADControlMotor, WPADChan chan, BOOL enabled) {
+    if (!IsGamepadChan(chan)) {
+        real_WPADControlMotor(chan, enabled);
+        return;
+    }
+    static uint8_t pattern[15] = {0xFF, 0xFF};
+    if (enabled && WPADIsMotorEnabled()) {
+        VPADControlMotor(VPAD_CHAN_0, pattern, 2);
+    } else {
+        VPADStopMotor(VPAD_CHAN_0);
+    }
+}
+
+DECL_FUNCTION(uint8_t, WPADGetBatteryLevel, WPADChan chan) {
+    if (!IsGamepadChan(chan)) return real_WPADGetBatteryLevel(chan);
+    return lastGamepad.battery / 0x30;      // full is 0xC0 on the GamePad and 4 here
+}
+
 WUPS_MUST_REPLACE(KPADReadEx, WUPS_LOADER_LIBRARY_PADSCORE, KPADReadEx);
 WUPS_MUST_REPLACE(KPADRead,   WUPS_LOADER_LIBRARY_PADSCORE, KPADRead);
 
 WUPS_MUST_REPLACE(WPADProbe,         WUPS_LOADER_LIBRARY_PADSCORE, WPADProbe);
 WUPS_MUST_REPLACE(WPADSetDataFormat, WUPS_LOADER_LIBRARY_PADSCORE, WPADSetDataFormat);
 WUPS_MUST_REPLACE(WPADGetDataFormat, WUPS_LOADER_LIBRARY_PADSCORE, WPADGetDataFormat);
+
+WUPS_MUST_REPLACE(WPADRead,            WUPS_LOADER_LIBRARY_PADSCORE, WPADRead);
+WUPS_MUST_REPLACE(WPADControlMotor,    WUPS_LOADER_LIBRARY_PADSCORE, WPADControlMotor);
+WUPS_MUST_REPLACE(WPADGetBatteryLevel, WUPS_LOADER_LIBRARY_PADSCORE, WPADGetBatteryLevel);
+
+WUPS_MUST_REPLACE(VPADRead, WUPS_LOADER_LIBRARY_VPAD, VPADRead);

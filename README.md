@@ -29,7 +29,26 @@ Open the Aroma plugin settings (L + D-pad Down + Minus on the GamePad) to choose
 | 1 / 2 | - | X / Y |
 | C / Z | A / B | L / ZL |
 
+| GamePad | Sideways Remote | Pro Controller | Classic Controller |
+|---|---|---|---|
+| D-pad | D-pad | D-pad | D-pad |
+| Left stick | D-pad | Left stick | Left stick |
+| Right stick | - | Right stick | Right stick |
+| A / B | 2 / 1 | A / B | A / B |
+| X / Y | A / B | X / Y | X / Y |
+| L / R / ZL / ZR | - | L / R / ZL / ZR | L / R / ZL / ZR |
+| Stick clicks | - | Stick clicks | - |
+
 Plus, Minus and HOME stay the same everywhere.
+
+# Using the GamePad as another controller
+Set **GamePad as** in the plugin settings. It is off by default.
+
+- The game stops seeing the GamePad as a GamePad, including its touch screen. To get it back, open the plugin settings and set **GamePad as** to None.
+- **GamePad controller slot** is the controller number the GamePad takes over. A real controller in that slot is ignored, so pick the first free one. For example, with 2 other controllers connected, use slot 3.
+- It only works in games, not in the Wii U Menu. Pro Controller mode only works in games that support the Pro Controller.
+- As a Sideways Remote, tilting the GamePad works like tilting the remote (experimental).
+- Don't use the original gamepadtopro plugin at the same time.
 
 # Custom button layouts
 Layouts are `.ini` text files in `sd:/WiiUInputPlugin/Layouts/`. Copy [`Example.ini`](Layouts/Example.ini), which lists every button, then choose your file under **Button layout** in the plugin settings.
@@ -43,6 +62,7 @@ ZR = SHAKE
 - Buttons you leave out keep their default.
 - The file is loaded when a game starts and when you close the plugin settings, so you can edit it without rebooting.
 - Lines with mistakes are skipped. The next time you open the plugin settings, they show how many there were.
+- Sections are named `[controller_mode]`, for example `[gamepad_pro]` or `[nunchuk_sideways]`.
 - `SHAKE` works in the Sideways Remote modes only. It is experimental and may not work in every game.
 
 # AI Usage
