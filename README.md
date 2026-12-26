@@ -29,7 +29,26 @@ Open the Aroma plugin settings (L + D-pad Down + Minus on the GamePad) to choose
 | 1 / 2 | - | X / Y |
 | C / Z | A / B | L / ZL |
 
+| GamePad | Sideways Remote | Pro Controller | Classic Controller |
+|---|---|---|---|
+| D-pad | D-pad | D-pad | D-pad |
+| Left stick | D-pad | Left stick | Left stick |
+| Right stick | - | Right stick | Right stick |
+| A / B | 2 / 1 | A / B | A / B |
+| X / Y | A / B | X / Y | X / Y |
+| L / R / ZL / ZR | - | L / R / ZL / ZR | L / R / ZL / ZR |
+| Stick clicks | - | Stick clicks | - |
+
 Plus, Minus and HOME stay the same everywhere.
+
+# Using the GamePad as another controller
+Set **GamePad as** in the plugin settings. It is off by default.
+
+- The game stops seeing the GamePad as a GamePad, including its touch screen. To get it back, open the plugin settings and set **GamePad as** to None.
+- **GamePad controller slot** is the controller number the GamePad takes over. A real controller in that slot is ignored, so pick the first free one. For example, with 2 other controllers connected, use slot 3.
+- It only works in games, not in the Wii U Menu. Pro Controller mode only works in games that support the Pro Controller.
+- As a Sideways Remote, tilting the GamePad works like tilting the remote (experimental).
+- Don't use the original gamepadtopro plugin at the same time.
 
 # Custom button layouts
 Layouts are `.ini` text files in `sd:/WiiUInputPlugin/Layouts/`. Copy [`Example.ini`](Layouts/Example.ini), which lists every button, then choose your file under **Button layout** in the plugin settings.
@@ -43,7 +62,17 @@ ZR = SHAKE
 - Buttons you leave out keep their default.
 - The file is loaded when a game starts and when you close the plugin settings, so you can edit it without rebooting.
 - Lines with mistakes are skipped. The next time you open the plugin settings, they show how many there were.
+- Sections are named `[controller_mode]`, for example `[gamepad_pro]` or `[nunchuk_sideways]`.
 - `SHAKE` works in the Sideways Remote modes only. It is experimental and may not work in every game.
+
+# Building
+GitHub builds the plugin on every push. Open the **Actions** tab, pick the newest run and download **WiiUInputPlugin** at the bottom of the page.
+
+To build it yourself with Docker:
+```bash
+docker build -t wiiuinputplugin-builder - < Dockerfile
+docker run --rm -v "$PWD:/project" wiiuinputplugin-builder make
+```
 
 # AI Usage
 This project was made almost entirely with AI usage. However, I do test on real hardware for each update.
@@ -53,4 +82,9 @@ awesome - Main owner/creator of the plugin.
 
 capitalistspz - Creator of gamepadtopro, this plugin based on their plugin. https://github.com/capitalistspz/gamepadtopro
 
-# MIT License
+Maschell and the wiiu-env contributors - Creators of the Wii U Plugin System (WUPS), the library this plugin is built with. https://github.com/wiiu-env/WiiUPluginSystem
+
+# License
+This plugin is under the [MIT License](LICENSE).
+
+The compiled `.wps` also contains parts of WUPS, which is under the [GNU LGPL v3](licenses/WUPS-LGPL-3.0.txt) (an addition to the [GNU GPL v3](licenses/GPL-3.0.txt)). To use a different version of WUPS, change it in the `Dockerfile` and build the plugin again.

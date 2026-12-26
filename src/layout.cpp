@@ -1,6 +1,7 @@
 #include "layout.h"
 
 #include <padscore/wpad.h>
+#include <vpad/input.h>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -48,6 +49,24 @@ static constexpr Button kProButtons[] = {
     {"R3",    WPAD_PRO_BUTTON_STICK_R},
     {"PLUS",  WPAD_PRO_BUTTON_PLUS},
     {"MINUS", WPAD_PRO_BUTTON_MINUS},
+    {"NONE",  0},
+};
+
+static constexpr Button kClassicButtons[] = {
+    {"UP",    WPAD_CLASSIC_BUTTON_UP},
+    {"DOWN",  WPAD_CLASSIC_BUTTON_DOWN},
+    {"LEFT",  WPAD_CLASSIC_BUTTON_LEFT},
+    {"RIGHT", WPAD_CLASSIC_BUTTON_RIGHT},
+    {"A",     WPAD_CLASSIC_BUTTON_A},
+    {"B",     WPAD_CLASSIC_BUTTON_B},
+    {"X",     WPAD_CLASSIC_BUTTON_X},
+    {"Y",     WPAD_CLASSIC_BUTTON_Y},
+    {"L",     WPAD_CLASSIC_BUTTON_L},
+    {"R",     WPAD_CLASSIC_BUTTON_R},
+    {"ZL",    WPAD_CLASSIC_BUTTON_ZL},
+    {"ZR",    WPAD_CLASSIC_BUTTON_ZR},
+    {"PLUS",  WPAD_CLASSIC_BUTTON_PLUS},
+    {"MINUS", WPAD_CLASSIC_BUTTON_MINUS},
     {"NONE",  0},
 };
 
@@ -123,7 +142,64 @@ static constexpr Mapping kNunchukPro[] = {
     {"MINUS", WPAD_BUTTON_MINUS, WPAD_PRO_BUTTON_MINUS},
 };
 
-constexpr int MAX_MAPPINGS = 14;
+static constexpr Mapping kGamepadSideways[] = {
+    {"UP",    VPAD_BUTTON_UP,      WPAD_BUTTON_RIGHT},
+    {"DOWN",  VPAD_BUTTON_DOWN,    WPAD_BUTTON_LEFT},
+    {"LEFT",  VPAD_BUTTON_LEFT,    WPAD_BUTTON_UP},
+    {"RIGHT", VPAD_BUTTON_RIGHT,   WPAD_BUTTON_DOWN},
+    {"A",     VPAD_BUTTON_A,       WPAD_BUTTON_2},
+    {"B",     VPAD_BUTTON_B,       WPAD_BUTTON_1},
+    {"X",     VPAD_BUTTON_X,       WPAD_BUTTON_A},
+    {"Y",     VPAD_BUTTON_Y,       WPAD_BUTTON_B},
+    {"L",     VPAD_BUTTON_L,       0},
+    {"R",     VPAD_BUTTON_R,       0},
+    {"ZL",    VPAD_BUTTON_ZL,      0},
+    {"ZR",    VPAD_BUTTON_ZR,      0},
+    {"L3",    VPAD_BUTTON_STICK_L, 0},
+    {"R3",    VPAD_BUTTON_STICK_R, 0},
+    {"PLUS",  VPAD_BUTTON_PLUS,    WPAD_BUTTON_PLUS},
+    {"MINUS", VPAD_BUTTON_MINUS,   WPAD_BUTTON_MINUS},
+};
+
+static constexpr Mapping kGamepadPro[] = {
+    {"UP",    VPAD_BUTTON_UP,      WPAD_PRO_BUTTON_UP},
+    {"DOWN",  VPAD_BUTTON_DOWN,    WPAD_PRO_BUTTON_DOWN},
+    {"LEFT",  VPAD_BUTTON_LEFT,    WPAD_PRO_BUTTON_LEFT},
+    {"RIGHT", VPAD_BUTTON_RIGHT,   WPAD_PRO_BUTTON_RIGHT},
+    {"A",     VPAD_BUTTON_A,       WPAD_PRO_BUTTON_A},
+    {"B",     VPAD_BUTTON_B,       WPAD_PRO_BUTTON_B},
+    {"X",     VPAD_BUTTON_X,       WPAD_PRO_BUTTON_X},
+    {"Y",     VPAD_BUTTON_Y,       WPAD_PRO_BUTTON_Y},
+    {"L",     VPAD_BUTTON_L,       WPAD_PRO_BUTTON_L},
+    {"R",     VPAD_BUTTON_R,       WPAD_PRO_BUTTON_R},
+    {"ZL",    VPAD_BUTTON_ZL,      WPAD_PRO_BUTTON_ZL},
+    {"ZR",    VPAD_BUTTON_ZR,      WPAD_PRO_BUTTON_ZR},
+    {"L3",    VPAD_BUTTON_STICK_L, WPAD_PRO_BUTTON_STICK_L},
+    {"R3",    VPAD_BUTTON_STICK_R, WPAD_PRO_BUTTON_STICK_R},
+    {"PLUS",  VPAD_BUTTON_PLUS,    WPAD_PRO_BUTTON_PLUS},
+    {"MINUS", VPAD_BUTTON_MINUS,   WPAD_PRO_BUTTON_MINUS},
+};
+
+static constexpr Mapping kGamepadClassic[] = {
+    {"UP",    VPAD_BUTTON_UP,      WPAD_CLASSIC_BUTTON_UP},
+    {"DOWN",  VPAD_BUTTON_DOWN,    WPAD_CLASSIC_BUTTON_DOWN},
+    {"LEFT",  VPAD_BUTTON_LEFT,    WPAD_CLASSIC_BUTTON_LEFT},
+    {"RIGHT", VPAD_BUTTON_RIGHT,   WPAD_CLASSIC_BUTTON_RIGHT},
+    {"A",     VPAD_BUTTON_A,       WPAD_CLASSIC_BUTTON_A},
+    {"B",     VPAD_BUTTON_B,       WPAD_CLASSIC_BUTTON_B},
+    {"X",     VPAD_BUTTON_X,       WPAD_CLASSIC_BUTTON_X},
+    {"Y",     VPAD_BUTTON_Y,       WPAD_CLASSIC_BUTTON_Y},
+    {"L",     VPAD_BUTTON_L,       WPAD_CLASSIC_BUTTON_L},
+    {"R",     VPAD_BUTTON_R,       WPAD_CLASSIC_BUTTON_R},
+    {"ZL",    VPAD_BUTTON_ZL,      WPAD_CLASSIC_BUTTON_ZL},
+    {"ZR",    VPAD_BUTTON_ZR,      WPAD_CLASSIC_BUTTON_ZR},
+    {"L3",    VPAD_BUTTON_STICK_L, 0},
+    {"R3",    VPAD_BUTTON_STICK_R, 0},
+    {"PLUS",  VPAD_BUTTON_PLUS,    WPAD_CLASSIC_BUTTON_PLUS},
+    {"MINUS", VPAD_BUTTON_MINUS,   WPAD_CLASSIC_BUTTON_MINUS},
+};
+
+constexpr int MAX_MAPPINGS = 16;
 
 struct Section {
     const char *name;
@@ -145,6 +221,9 @@ static constexpr Section kSections[] = {
     MakeSection("nunchuk_sideways", kNunchukSideways, kRemoteButtons),
     MakeSection("classic_pro",      kClassicPro,      kProButtons),
     MakeSection("nunchuk_pro",      kNunchukPro,      kProButtons),
+    MakeSection("gamepad_sideways", kGamepadSideways, kRemoteButtons),
+    MakeSection("gamepad_pro",      kGamepadPro,      kProButtons),
+    MakeSection("gamepad_classic",  kGamepadClassic,  kClassicButtons),
 };
 static_assert(std::size(kSections) == LAYOUT_SECTION_COUNT);
 
