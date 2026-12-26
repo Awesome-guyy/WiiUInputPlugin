@@ -302,10 +302,20 @@ static uint32_t GamepadHold(const VPADStatus &v) {
     }
 }
 
+// Some versions of wut misspell this field, so accept both names
+template<typename T>
+static const auto &GamepadMotion(const T &v) {
+    if constexpr (requires { v.accelerometer; }) {
+        return v.accelerometer;
+    } else {
+        return v.accelorometer;
+    }
+}
+
 // The GamePad's motion data as a remote held sideways would measure it:
 // the remote's front points to the left, and its right side away from the player
 static KPADVec3D GamepadAccAsSideways(const VPADStatus &v) {
-    const auto &a = v.accelerometer.acc;
+    const auto &a = GamepadMotion(v).acc;
     return {-a.z, a.y, a.x};
 }
 
@@ -343,8 +353,8 @@ static void WriteGamepadSample(KPADStatus &k, const VPADStatus &v, uint32_t hold
     }
 
     k.acc          = GamepadAccAsSideways(v);
-    k.accMagnitude = v.accelerometer.magnitude;
-    k.accVariation = v.accelerometer.variation;
+    k.accMagnitude = GamepadMotion(v).magnitude;
+    k.accVariation = GamepadMotion(v).variation;
     WriteRemoteButtons(k, hold, prev);
 }
 
