@@ -24,4 +24,5 @@ jobs:
           path: |
             WiiUInputPlugin.wps
             Layouts/
+            LICENSE
           if-no-files-found: error
