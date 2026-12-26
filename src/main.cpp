@@ -1,17 +1,26 @@
 #include <wups.h>
 #include <wups/config/WUPSConfigItemBoolean.h>
 #include <wups/config/WUPSConfigItemMultipleValues.h>
+#include <wups/config/WUPSConfigItemStub.h>
 #include <wups/config_api.h>
 #include <padscore/wpad.h>
 #include <padscore/kpad.h>
+#include <coreinit/time.h>
+#include <dirent.h>
+#include <strings.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <string_view>
+#include <vector>
+#include "layout.h"
 #include "padscore_extra.h"
 
 WUPS_PLUGIN_NAME("WiiUInputPlugin");
 WUPS_PLUGIN_DESCRIPTION("Classic Controller and Nunchuk to sideways Wii Remote or Pro Controller. Based on gamepadtopro by capitalistspz");
-WUPS_PLUGIN_VERSION("v0.8.0");
+WUPS_PLUGIN_VERSION("v1.0.0");
 WUPS_PLUGIN_AUTHOR("awesome, capitalistspz");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -21,6 +30,9 @@ WUPS_USE_STORAGE("WiiUInputPlugin");
 #define ENABLE_CONFIG_ID  "enabled"
 #define CCMODE_CONFIG_ID  "ccmode"
 #define NCMODE_CONFIG_ID  "ncmode"
+#define LAYOUT_CONFIG_ID  "layout"
+
+#define LAYOUT_FOLDER "fs:/vol/external01/WiiUInputPlugin/Layouts/"
 
 // Same three choices for both devices
 enum Mode { MODE_OFF = 0, MODE_SIDEWAYS = 1, MODE_PRO = 2 };
@@ -29,6 +41,9 @@ enum Mode { MODE_OFF = 0, MODE_SIDEWAYS = 1, MODE_PRO = 2 };
 static bool pluginEnabled = true;
 static int  ccMode = MODE_SIDEWAYS;   // Classic Controller
 static int  ncMode = MODE_SIDEWAYS;   // Wii Remote + Nunchuk
+static std::string layoutFile;        // file name inside LAYOUT_FOLDER, empty = built-in
+
+static int layoutResult = 0;          // what LayoutLoad returned last
 
 // While the config menu is open, pass real input through so the menu navigates normally
 static bool configMenuOpen = false;
@@ -42,8 +57,25 @@ static bool formatForced[7] = {};
 
 constexpr float STICK_THRESHOLD = 0.5f;
 
+// Fake shake: how hard (in g, added to each axis) and how often it changes direction
+constexpr float SHAKE_STRENGTH = 2.5f;
+constexpr uint32_t SHAKE_FLIP_MS = 33;
+
 static bool ShouldConvert() {
     return pluginEnabled && !configMenuOpen;
+}
+
+// Games that turn on MotionPlus see these extensions under a different type
+static bool IsClassic(uint8_t ext) { return ext == WPAD_EXT_CLASSIC || ext == WPAD_EXT_MPLUS_CLASSIC; }
+static bool IsNunchuk(uint8_t ext) { return ext == WPAD_EXT_NUNCHUK || ext == WPAD_EXT_MPLUS_NUNCHUK; }
+
+static void LoadLayout() {
+    if (layoutFile.empty()) {
+        LayoutReset();
+        layoutResult = 0;
+    } else {
+        layoutResult = LayoutLoad((LAYOUT_FOLDER + layoutFile).c_str());
+    }
 }
 
 // Which Pro-mode substitute (if any) applies to this extension type?
@@ -65,137 +97,120 @@ static uint32_t StickToDpad(float x, float y) {
     return out;
 }
 
-static uint32_t ConvertClassic(const KPADStatus &k) {
+static uint32_t SidewaysFromClassic(const KPADStatus &k) {
     const uint32_t c = k.classic.hold;
+
+    // The remote's own + / - / HOME keep working. If + or - is held on the Classic Controller,
+    // the layout alone decides what it does.
     uint32_t out = k.hold & (WPAD_BUTTON_PLUS | WPAD_BUTTON_MINUS | WPAD_BUTTON_HOME);
+    if (c & WPAD_CLASSIC_BUTTON_PLUS)  out &= ~WPAD_BUTTON_PLUS;
+    if (c & WPAD_CLASSIC_BUTTON_MINUS) out &= ~WPAD_BUTTON_MINUS;
 
-    // D-pad, sideways
-    if (c & WPAD_CLASSIC_BUTTON_UP)    out |= WPAD_BUTTON_RIGHT;
-    if (c & WPAD_CLASSIC_BUTTON_DOWN)  out |= WPAD_BUTTON_LEFT;
-    if (c & WPAD_CLASSIC_BUTTON_LEFT)  out |= WPAD_BUTTON_UP;
-    if (c & WPAD_CLASSIC_BUTTON_RIGHT) out |= WPAD_BUTTON_DOWN;
-
-    // Face buttons
-    if (c & WPAD_CLASSIC_BUTTON_A) out |= WPAD_BUTTON_2;
-    if (c & WPAD_CLASSIC_BUTTON_B) out |= WPAD_BUTTON_1;
-    if (c & WPAD_CLASSIC_BUTTON_X) out |= WPAD_BUTTON_A;
-    if (c & WPAD_CLASSIC_BUTTON_Y) out |= WPAD_BUTTON_B;
-
-    // Plus / Minus
-    if (c & WPAD_CLASSIC_BUTTON_PLUS)  out |= WPAD_BUTTON_PLUS;
-    if (c & WPAD_CLASSIC_BUTTON_MINUS) out |= WPAD_BUTTON_MINUS;
-
-    // Left stick as D-pad
+    out |= LayoutConvert(LAYOUT_CLASSIC_SIDEWAYS, c);
     out |= StickToDpad(k.classic.leftStick.x, k.classic.leftStick.y);
-
     return out;
 }
 
-static uint32_t ConvertNunchuk(const KPADStatus &k) {
-    const uint32_t h = k.hold;   // remote buttons, plus C and Z from the Nunchuk
-    uint32_t out = h & (WPAD_BUTTON_PLUS | WPAD_BUTTON_MINUS | WPAD_BUTTON_HOME);
-
-    // Remote A/B -> 2/1
-    if (h & WPAD_BUTTON_A) out |= WPAD_BUTTON_2;
-    if (h & WPAD_BUTTON_B) out |= WPAD_BUTTON_1;
-
-    // Nunchuk C/Z -> A/B
-    if (h & WPAD_BUTTON_C) out |= WPAD_BUTTON_A;
-    if (h & WPAD_BUTTON_Z) out |= WPAD_BUTTON_B;
-
-    // Nunchuk stick as sideways D-pad
-    out |= StickToDpad(k.nunchuk.stick.x, k.nunchuk.stick.y);
-
-    return out;
+static uint32_t SidewaysFromNunchuk(const KPADStatus &k) {
+    // k.hold has the remote's buttons, plus C and Z from the Nunchuk
+    return (k.hold & WPAD_BUTTON_HOME)
+         | LayoutConvert(LAYOUT_NUNCHUK_SIDEWAYS, k.hold)
+         | StickToDpad(k.nunchuk.stick.x, k.nunchuk.stick.y);
 }
 
-// Wipes the sample and writes it as a Pro Controller sample.
-// Callers must read everything they need BEFORE calling (the extension data shares a union).
-static uint32_t FinishProSample(KPADStatus &k, uint32_t p,
-                                float lx, float ly, float rx, float ry,
-                                uint32_t prevPro) {
-    // Digital stick directions (menus use these)
-    if (lx < -STICK_THRESHOLD) p |= WPAD_PRO_STICK_L_EMULATION_LEFT;
-    if (lx >  STICK_THRESHOLD) p |= WPAD_PRO_STICK_L_EMULATION_RIGHT;
-    if (ly < -STICK_THRESHOLD) p |= WPAD_PRO_STICK_L_EMULATION_DOWN;
-    if (ly >  STICK_THRESHOLD) p |= WPAD_PRO_STICK_L_EMULATION_UP;
-    if (rx < -STICK_THRESHOLD) p |= WPAD_PRO_STICK_R_EMULATION_LEFT;
-    if (rx >  STICK_THRESHOLD) p |= WPAD_PRO_STICK_R_EMULATION_RIGHT;
-    if (ry < -STICK_THRESHOLD) p |= WPAD_PRO_STICK_R_EMULATION_DOWN;
-    if (ry >  STICK_THRESHOLD) p |= WPAD_PRO_STICK_R_EMULATION_UP;
+// Makes the sample look like the remote is being shaken
+static void ApplyShake(KPADStatus &k) {
+    const bool flip = (OSTicksToMilliseconds(OSGetSystemTime()) / SHAKE_FLIP_MS) & 1;
+    const float s = flip ? SHAKE_STRENGTH : -SHAKE_STRENGTH;
+    k.acc.x += s;
+    k.acc.y += s;
+    k.acc.z += s;
+    k.accMagnitude = sqrtf(k.acc.x * k.acc.x + k.acc.y * k.acc.y + k.acc.z * k.acc.z);
+    k.accVariation = 2.0f * SHAKE_STRENGTH;
+}
 
-    memset(&k, 0, sizeof(KPADStatus));
-    k.pro.hold    = p;
-    k.pro.trigger = p & ~prevPro;
-    k.pro.release = ~p & prevPro;
-    k.pro.leftStick.x  = lx;
-    k.pro.leftStick.y  = ly;
-    k.pro.rightStick.x = rx;
-    k.pro.rightStick.y = ry;
-    k.pro.charging = false;
-    k.pro.wired    = false;
-    k.extensionType = WPAD_EXT_PRO_CONTROLLER;
-    k.format        = WPAD_FMT_PRO_CONTROLLER;
-    k.error         = KPAD_ERROR_OK;
+// Rewrites the sample as a Wii Remote with nothing plugged in
+static void WriteSidewaysSample(KPADStatus &k, uint32_t hold, uint32_t prev) {
+    if (hold & LAYOUT_SHAKE) ApplyShake(k);
+    hold &= ~LAYOUT_SHAKE;
+    prev &= ~LAYOUT_SHAKE;
 
+    k.hold    = hold;
+    k.trigger = hold & ~prev;
+    k.release = ~hold & prev;
+
+    if (k.extensionType == WPAD_EXT_MPLUS_CLASSIC || k.extensionType == WPAD_EXT_MPLUS_NUNCHUK) {
+        k.extensionType = WPAD_EXT_MPLUS;   // the format is already the MotionPlus one
+        return;
+    }
+    k.extensionType = WPAD_EXT_CORE;
+    // Same format minus the extension, so games still know whether there is motion data
+    switch (k.format) {
+        case WPAD_FMT_CLASSIC_ACC:
+        case WPAD_FMT_NUNCHUK_ACC:
+            k.format = WPAD_FMT_CORE_ACC;
+            break;
+        case WPAD_FMT_CLASSIC_ACC_DPD:
+        case WPAD_FMT_NUNCHUK_ACC_DPD:
+            k.format = WPAD_FMT_CORE_ACC_DPD;
+            break;
+        default:
+            k.format = WPAD_FMT_CORE;
+            break;
+    }
+}
+
+// A Pro Controller's buttons and sticks
+struct ProInput {
+    uint32_t hold;
+    float lx, ly, rx, ry;
+};
+
+// Digital stick directions (menus use these)
+static uint32_t StickEmulation(const ProInput &in) {
+    uint32_t p = 0;
+    if (in.lx < -STICK_THRESHOLD) p |= WPAD_PRO_STICK_L_EMULATION_LEFT;
+    if (in.lx >  STICK_THRESHOLD) p |= WPAD_PRO_STICK_L_EMULATION_RIGHT;
+    if (in.ly < -STICK_THRESHOLD) p |= WPAD_PRO_STICK_L_EMULATION_DOWN;
+    if (in.ly >  STICK_THRESHOLD) p |= WPAD_PRO_STICK_L_EMULATION_UP;
+    if (in.rx < -STICK_THRESHOLD) p |= WPAD_PRO_STICK_R_EMULATION_LEFT;
+    if (in.rx >  STICK_THRESHOLD) p |= WPAD_PRO_STICK_R_EMULATION_RIGHT;
+    if (in.ry < -STICK_THRESHOLD) p |= WPAD_PRO_STICK_R_EMULATION_DOWN;
+    if (in.ry >  STICK_THRESHOLD) p |= WPAD_PRO_STICK_R_EMULATION_UP;
     return p;
 }
 
-static uint32_t BuildProFromClassic(KPADStatus &k, uint32_t prevPro) {
+static ProInput ProFromClassic(const KPADStatus &k) {
     const uint32_t c = k.classic.hold;
-    const bool home = (c & WPAD_CLASSIC_BUTTON_HOME) || (k.hold & WPAD_BUTTON_HOME);
-    const float lx = k.classic.leftStick.x,  ly = k.classic.leftStick.y;
-    const float rx = k.classic.rightStick.x, ry = k.classic.rightStick.y;
-
-    uint32_t p = 0;
-
-    if (c & WPAD_CLASSIC_BUTTON_A) p |= WPAD_PRO_BUTTON_A;
-    if (c & WPAD_CLASSIC_BUTTON_B) p |= WPAD_PRO_BUTTON_B;
-    if (c & WPAD_CLASSIC_BUTTON_X) p |= WPAD_PRO_BUTTON_X;
-    if (c & WPAD_CLASSIC_BUTTON_Y) p |= WPAD_PRO_BUTTON_Y;
-
-    if (c & WPAD_CLASSIC_BUTTON_UP)    p |= WPAD_PRO_BUTTON_UP;
-    if (c & WPAD_CLASSIC_BUTTON_DOWN)  p |= WPAD_PRO_BUTTON_DOWN;
-    if (c & WPAD_CLASSIC_BUTTON_LEFT)  p |= WPAD_PRO_BUTTON_LEFT;
-    if (c & WPAD_CLASSIC_BUTTON_RIGHT) p |= WPAD_PRO_BUTTON_RIGHT;
-
-    if (c & WPAD_CLASSIC_BUTTON_L)  p |= WPAD_PRO_TRIGGER_L;
-    if (c & WPAD_CLASSIC_BUTTON_R)  p |= WPAD_PRO_TRIGGER_R;
-    if (c & WPAD_CLASSIC_BUTTON_ZL) p |= WPAD_PRO_TRIGGER_ZL;
-    if (c & WPAD_CLASSIC_BUTTON_ZR) p |= WPAD_PRO_TRIGGER_ZR;
-
-    if (c & WPAD_CLASSIC_BUTTON_PLUS)  p |= WPAD_PRO_BUTTON_PLUS;
-    if (c & WPAD_CLASSIC_BUTTON_MINUS) p |= WPAD_PRO_BUTTON_MINUS;
-    if (home)                          p |= WPAD_PRO_BUTTON_HOME;
-
-    // (L3 / R3 stick clicks intentionally not mapped yet)
-    return FinishProSample(k, p, lx, ly, rx, ry, prevPro);
+    ProInput in = {LayoutConvert(LAYOUT_CLASSIC_PRO, c),
+                   k.classic.leftStick.x, k.classic.leftStick.y,
+                   k.classic.rightStick.x, k.classic.rightStick.y};
+    if ((c & WPAD_CLASSIC_BUTTON_HOME) || (k.hold & WPAD_BUTTON_HOME)) in.hold |= WPAD_PRO_BUTTON_HOME;
+    in.hold |= StickEmulation(in);
+    return in;
 }
 
-static uint32_t BuildProFromNunchuk(KPADStatus &k, uint32_t prevPro) {
-    const uint32_t h = k.hold;
-    const float lx = k.nunchuk.stick.x, ly = k.nunchuk.stick.y;
+static ProInput ProFromNunchuk(const KPADStatus &k) {
+    ProInput in = {LayoutConvert(LAYOUT_NUNCHUK_PRO, k.hold),
+                   k.nunchuk.stick.x, k.nunchuk.stick.y, 0.0f, 0.0f};
+    if (k.hold & WPAD_BUTTON_HOME) in.hold |= WPAD_PRO_BUTTON_HOME;
+    in.hold |= StickEmulation(in);
+    return in;
+}
 
-    uint32_t p = 0;
-
-    if (h & WPAD_BUTTON_A) p |= WPAD_PRO_BUTTON_A;
-    if (h & WPAD_BUTTON_B) p |= WPAD_PRO_BUTTON_B;
-    if (h & WPAD_BUTTON_1) p |= WPAD_PRO_BUTTON_X;
-    if (h & WPAD_BUTTON_2) p |= WPAD_PRO_BUTTON_Y;
-
-    if (h & WPAD_BUTTON_UP)    p |= WPAD_PRO_BUTTON_UP;
-    if (h & WPAD_BUTTON_DOWN)  p |= WPAD_PRO_BUTTON_DOWN;
-    if (h & WPAD_BUTTON_LEFT)  p |= WPAD_PRO_BUTTON_LEFT;
-    if (h & WPAD_BUTTON_RIGHT) p |= WPAD_PRO_BUTTON_RIGHT;
-
-    if (h & WPAD_BUTTON_C) p |= WPAD_PRO_TRIGGER_L;
-    if (h & WPAD_BUTTON_Z) p |= WPAD_PRO_TRIGGER_ZL;
-
-    if (h & WPAD_BUTTON_PLUS)  p |= WPAD_PRO_BUTTON_PLUS;
-    if (h & WPAD_BUTTON_MINUS) p |= WPAD_PRO_BUTTON_MINUS;
-    if (h & WPAD_BUTTON_HOME)  p |= WPAD_PRO_BUTTON_HOME;
-
-    return FinishProSample(k, p, lx, ly, 0.0f, 0.0f, prevPro);
+// Rewrites the sample as a Pro Controller
+static void WriteProSample(KPADStatus &k, const ProInput &in, uint32_t prev) {
+    memset(&k, 0, sizeof(KPADStatus));
+    k.pro.hold    = in.hold;
+    k.pro.trigger = in.hold & ~prev;
+    k.pro.release = ~in.hold & prev;
+    k.pro.leftStick.x  = in.lx;
+    k.pro.leftStick.y  = in.ly;
+    k.pro.rightStick.x = in.rx;
+    k.pro.rightStick.y = in.ry;
+    k.extensionType = WPAD_EXT_PRO_CONTROLLER;
+    k.format        = WPAD_FMT_PRO_CONTROLLER;
+    k.error         = KPAD_ERROR_OK;
 }
 
 // ---- Config menu ----
@@ -206,14 +221,50 @@ static const WUPSConfigItemMultipleValues::ValuePair kModeValues[] = {
     {MODE_PRO,      "Pro Controller"},
 };
 
+// Layout choices shown in the menu. Entry 0 is the built-in layout, the rest are file names.
+static std::vector<std::string> layoutChoices;
+
+static void FindLayouts() {
+    layoutChoices.clear();
+    if (DIR *dir = opendir(LAYOUT_FOLDER)) {
+        while (const dirent *entry = readdir(dir)) {
+            const std::string name = entry->d_name;
+            // Names starting with "." are hidden files (macOS makes "._Name.ini" copies)
+            if (name.size() > 4 && name[0] != '.' && strcasecmp(name.c_str() + name.size() - 4, ".ini") == 0) {
+                layoutChoices.push_back(name);
+            }
+        }
+        closedir(dir);
+    }
+    // Keep the saved choice in the list even if its file is gone
+    if (!layoutFile.empty() && std::find(layoutChoices.begin(), layoutChoices.end(), layoutFile) == layoutChoices.end()) {
+        layoutChoices.push_back(layoutFile);
+    }
+    std::sort(layoutChoices.begin(), layoutChoices.end());
+    layoutChoices.insert(layoutChoices.begin(), "");
+}
+
+// Forget faked formats, the game will set its format again for the new mode
+static void ForgetForcedFormats() {
+    memset(formatForced, 0, sizeof(formatForced));
+}
+
 void boolItemChanged(ConfigItemBoolean *item, bool newValue) {
     if (std::string_view(ENABLE_CONFIG_ID) == item->identifier) {
         pluginEnabled = newValue;
+        ForgetForcedFormats();
         WUPSStorageAPI::Store(item->identifier, newValue);
     }
 }
 
+void layoutItemChanged(ConfigItemMultipleValues *item, uint32_t newValue) {
+    if (newValue >= layoutChoices.size()) return;
+    layoutFile = layoutChoices[newValue];   // loaded when the menu closes
+    WUPSStorageAPI::Store(item->identifier, layoutFile);
+}
+
 void modeItemChanged(ConfigItemMultipleValues *item, uint32_t newValue) {
+    ForgetForcedFormats();
     if (std::string_view(CCMODE_CONFIG_ID) == item->identifier) {
         ccMode = (int) newValue;
         WUPSStorageAPI::Store(item->identifier, ccMode);
@@ -242,6 +293,28 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
                 NCMODE_CONFIG_ID, "Wii Remote + Nunchuk as",
                 (int32_t) MODE_SIDEWAYS, (int32_t) ncMode,
                 kModeValues, &modeItemChanged));
+
+        FindLayouts();
+        std::vector<WUPSConfigItemMultipleValues::ValuePair> layoutValues;
+        int current = 0;
+        for (size_t i = 0; i < layoutChoices.size(); ++i) {
+            std::string_view name = "Built-in";
+            if (i > 0) {
+                name = layoutChoices[i];
+                name.remove_suffix(4);      // ".ini"
+            }
+            layoutValues.push_back({(uint32_t) i, name});
+            if (layoutChoices[i] == layoutFile) current = (int) i;
+        }
+        root.add(WUPSConfigItemMultipleValues::CreateFromIndex(
+                LAYOUT_CONFIG_ID, "Button layout", 0, current,
+                layoutValues, &layoutItemChanged));
+
+        if (layoutResult == LAYOUT_NOT_FOUND) {
+            root.add(WUPSConfigItemStub::Create("Layout file not found, using Built-in"));
+        } else if (layoutResult > 0) {
+            root.add(WUPSConfigItemStub::Create("Layout lines skipped (mistakes): " + std::to_string(layoutResult)));
+        }
     } catch (std::exception &e) {
         return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;
     }
@@ -251,6 +324,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 
 void ConfigMenuClosedCallback() {
     WUPSStorageAPI::SaveStorage();
+    LoadLayout();   // also picks up edits to the file
     configMenuOpen = false;
 }
 
@@ -261,7 +335,19 @@ INITIALIZE_PLUGIN() {
     WUPSStorageAPI::GetOrStoreDefault(ENABLE_CONFIG_ID, pluginEnabled, true);
     WUPSStorageAPI::GetOrStoreDefault(CCMODE_CONFIG_ID, ccMode, (int) MODE_SIDEWAYS);
     WUPSStorageAPI::GetOrStoreDefault(NCMODE_CONFIG_ID, ncMode, (int) MODE_SIDEWAYS);
+    WUPSStorageAPI::GetOrStoreDefault(LAYOUT_CONFIG_ID, layoutFile, std::string());
     WUPSStorageAPI::SaveStorage();
+
+    LayoutReset();
+}
+
+// The plugin stays loaded between games, so start each one clean
+ON_APPLICATION_START() {
+    configMenuOpen = false;
+    memset(prevHold, 0, sizeof(prevHold));
+    memset(prevProHold, 0, sizeof(prevProHold));
+    ForgetForcedFormats();
+    LoadLayout();
 }
 
 // ---- Hooks ----
@@ -302,41 +388,36 @@ DECL_FUNCTION(WPADDataFormat, WPADGetDataFormat, WPADChan chan) {
 
 DECL_FUNCTION(int32_t, KPADReadEx, KPADChan chan, KPADStatus *data, uint32_t size, KPADError *err) {
     int32_t n = real_KPADReadEx(chan, data, size, err);
-    if (!ShouldConvert() || n <= 0 || chan < 0 || chan > 6) return n;
+    if (n <= 0 || chan < 0 || chan > 6) return n;
 
-    uint32_t prev = prevHold[chan];
-    uint32_t prevP = prevProHold[chan];
+    // Buttons are tracked even while real input is passed through, so that a button
+    // held while the config menu closes is not seen as a new press
+    const bool convert = ShouldConvert();
+    uint32_t &prev  = prevHold[chan];
+    uint32_t &prevP = prevProHold[chan];
+
     for (int i = n - 1; i >= 0; --i) {          // oldest to newest
-        const bool isClassic = data[i].extensionType == WPAD_EXT_CLASSIC;
-        const bool isNunchuk = data[i].extensionType == WPAD_EXT_NUNCHUK;
+        KPADStatus &k = data[i];
+        const bool isClassic = IsClassic(k.extensionType);
+        int mode = isClassic ? ccMode : IsNunchuk(k.extensionType) ? ncMode : MODE_OFF;
+        // WPADProbe does not fake a Pro Controller while MotionPlus is on, so don't do it here either
+        if (mode == MODE_PRO && k.extensionType != WPAD_EXT_CLASSIC && k.extensionType != WPAD_EXT_NUNCHUK) mode = MODE_OFF;
 
-        if (isClassic && ccMode == MODE_PRO) {
-            prevP = BuildProFromClassic(data[i], prevP);
-            continue;
-        }
-        if (isNunchuk && ncMode == MODE_PRO) {
-            prevP = BuildProFromNunchuk(data[i], prevP);
-            continue;
-        }
-
-        uint32_t hold;
-        if (isClassic && ccMode == MODE_SIDEWAYS) {
-            hold = ConvertClassic(data[i]);
-        } else if (isNunchuk && ncMode == MODE_SIDEWAYS) {
-            hold = ConvertNunchuk(data[i]);
+        if (mode == MODE_PRO) {
+            const ProInput in = isClassic ? ProFromClassic(k) : ProFromNunchuk(k);
+            if (convert) WriteProSample(k, in, prevP);
+            prevP = in.hold;
+            prev  = 0;
+        } else if (mode == MODE_SIDEWAYS) {
+            const uint32_t hold = isClassic ? SidewaysFromClassic(k) : SidewaysFromNunchuk(k);
+            if (convert) WriteSidewaysSample(k, hold, prev);
+            prev  = hold;
+            prevP = 0;
         } else {
-            continue;
+            prev  = 0;
+            prevP = 0;
         }
-
-        data[i].hold    = hold;
-        data[i].trigger = hold & ~prev;
-        data[i].release = ~hold & prev;
-        data[i].extensionType = WPAD_EXT_CORE;
-        data[i].format        = WPAD_FMT_CORE;
-        prev = hold;
     }
-    prevHold[chan] = prev;
-    prevProHold[chan] = prevP;
     return n;
 }
 
