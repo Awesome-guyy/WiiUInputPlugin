@@ -11,6 +11,7 @@
 #include <coreinit/title.h>
 #include <dirent.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <malloc.h>
 #include <algorithm>
 #include <atomic>
@@ -42,7 +43,9 @@ WUPS_USE_STORAGE("WiiUInputPlugin");
 #define GPSLOT_CONFIG_ID  "gpslot"
 #define PROMODE_CONFIG_ID "promode"
 
-#define LAYOUT_FOLDER "fs:/vol/external01/WiiUInputPlugin/Layouts/"
+#define PLUGIN_FOLDER "fs:/vol/external01/WiiUInputPlugin"
+#define LAYOUT_FOLDER PLUGIN_FOLDER "/Layouts/"
+#define GYRO_LOG_FILE PLUGIN_FOLDER "/gyro-log.txt"
 
 // What a controller acts as. Not every controller offers every mode, see the lists for the config menu.
 enum Mode { MODE_OFF = 0, MODE_SIDEWAYS = 1, MODE_PRO = 2, MODE_CLASSIC = 3, MODE_GAMEPAD = 4 };
@@ -94,9 +97,27 @@ static int gyroChan = -1;               // channel this plugin turned MotionPlus
 static int gyroAttempts = 0;
 static OSTime lastGyroAttempt = 0;
 
-// Shown in the config menu to find out why the gyro does not start
-static int gyroResult = 9;              // what the controller library reported last, 9 = nothing yet
-static uint32_t gyroSeenExt = 0;        // bit N is set once the remote reported extension type N
+static bool gyroSwitchedToNunchuk = false;
+
+// What happened while starting the gyro, to find out why it fails. Saved to the SD card by the config menu.
+struct GyroEvent {
+    OSTime time;
+    const char *what;
+    int value;
+};
+static GyroEvent gyroLog[96];
+static uint32_t gyroLogCount = 0;       // when full, new events are dropped: the start is what matters
+
+static void LogGyro(const char *what, int value) {
+    if (gyroLogCount < std::size(gyroLog)) gyroLog[gyroLogCount++] = {OSGetSystemTime(), what, value};
+}
+
+// Only logs if the value is different from last time
+static void LogGyroChange(const char *what, int value, int &last) {
+    if (value != last) LogGyro(what, value);
+    last = value;
+}
+static int lastExt, lastFormat, lastMode, lastProbe, lastValid;
 
 constexpr uint32_t KPAD_WAIT_MS = 5000;         // time a game gets to start the library itself
 constexpr uint32_t GYRO_START_MS = 10000;        // time MotionPlus gets to start
@@ -510,7 +531,7 @@ static SourceState SourceFromSample(const KPADStatus &k) {
 }
 
 static void GyroCallback(KPADChan, KPADControlMplsStatus status) {
-    gyroResult = status;
+    LogGyro("library callback", status);
 }
 
 // Is MotionPlus still starting on this channel? The remote reports other extension types meanwhile.
@@ -531,31 +552,50 @@ static void EnableGyro(int chan) {
 
     // Without this memory the library does not calculate any gyro data. It is kept for later games.
     static void *workArea = nullptr;
-    if (!workArea) workArea = memalign(0x40, KPADGetMplsWorkSize());
-    if (!workArea) return;
+    if (!workArea) {
+        const uint32_t size = KPADGetMplsWorkSize();
+        LogGyro("work area size", (int) size);
+        workArea = memalign(0x40, std::max<uint32_t>(size, 0x40));
+        if (!workArea) LogGyro("out of memory", 0);
+    }
 
-    if (gyroAttempts > 0 && gyroChan >= 0) KPADDisableMpls((KPADChan) gyroChan);
-    KPADSetMplsWorkarea(workArea);
+    // Each attempt tries something different, as it is unknown what a game's setup needs:
+    // 1. just turn it on, 2. reset the library first, 3. without the Nunchuk (which is added back once it runs)
+    ++gyroAttempts;
+    LogGyro("attempt", gyroAttempts);
+    LogGyro("MotionPlus built in", WPADIsMplsIntegrated((WPADChan) chan));
+    if (gyroAttempts > 1 && gyroChan >= 0) KPADDisableMpls((KPADChan) gyroChan);
+    if (workArea) KPADSetMplsWorkarea(workArea);
+    if (gyroAttempts == 2) KPADReset();
     KPADSetControlMplsCallback((KPADChan) chan, GyroCallback);
-    KPADEnableMpls((KPADChan) chan, WPAD_MPLS_MODE_MPLS_NUNCHUK);
+    KPADEnableMpls((KPADChan) chan, gyroAttempts == 3 ? WPAD_MPLS_MODE_MPLS_ONLY : WPAD_MPLS_MODE_MPLS_NUNCHUK);
     gyroChan = chan;
     lastGyroAttempt = OSGetSystemTime();
-    ++gyroAttempts;
+    gyroSwitchedToNunchuk = false;
 }
 
 // One line for the config menu
 static std::string SourceStatus() {
-    if (sourceChan < 0) return "GamePad replacement: no controller found";
-    if (ncMode != MODE_GAMEPAD) return "GamePad replacement: connected";
-    if (source.hasMotion) return "GamePad replacement: connected, gyro works";
+    if (!pluginEnabled)     return "Status: plugin is off";
+    if (!IsGame(titleId))   return "Status: start a game first";
+    if (sourceChan < 0)     return "Status: no controller to use as GamePad";
+    if (source.hasMotion)   return "Status: controller connected, gyro works";
+    if (ncMode != MODE_GAMEPAD) return "Status: controller connected";
+    if (gyroAttempts >= GYRO_MAX_ATTEMPTS && !GyroStarting(gyroChan)) return "Status: controller connected, gyro failed";
+    return "Status: controller connected, gyro attempt " + std::to_string(gyroAttempts) + " of " + std::to_string(GYRO_MAX_ATTEMPTS);
+}
 
-    WPADExtensionType ext = WPAD_EXT_DEV_NOT_FOUND;
-    WPADProbe((WPADChan) sourceChan, &ext);
-    char text[80];
-    snprintf(text, sizeof(text), "No gyro. Code: E%d M%d A%d R%d B%d S%X",
-             (int) ext, (int) KPADGetMplsStatus((KPADChan) sourceChan), gyroAttempts, gyroResult,
-             (int) WPADIsMplsIntegrated((WPADChan) sourceChan), (unsigned) gyroSeenExt);
-    return text;
+static void SaveGyroLog() {
+    if (gyroLogCount == 0) return;
+    mkdir(PLUGIN_FOLDER, 0777);
+    FILE *file = fopen(GYRO_LOG_FILE, "w");
+    if (!file) return;
+    fprintf(file, "WiiUInputPlugin gyro log, game %08X\n%s\n", (unsigned) titleId, SourceStatus().c_str());
+    for (uint32_t i = 0; i < gyroLogCount; ++i) {
+        const int ms = (int) OSTicksToMilliseconds(gyroLog[i].time - gameStartTime);
+        fprintf(file, "%d.%03d s  %s: %d\n", ms / 1000, ms % 1000, gyroLog[i].what, gyroLog[i].value);
+    }
+    fclose(file);
 }
 
 // ---- Config menu ----
@@ -680,6 +720,12 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
     };
 
     try {
+        // At the top, so that it can't be overlooked
+        if (proMode == MODE_GAMEPAD || ncMode == MODE_GAMEPAD) {
+            add("Status", [&] { return WUPSConfigItemStub::Create(SourceStatus()); });
+            SaveGyroLog();
+        }
+
         add("WiiUInputPlugin", [&] { return WUPSConfigItemBoolean::Create(ENABLE_CONFIG_ID, "WiiUInputPlugin",
                                                true, pluginEnabled,
                                                &boolItemChanged); });
@@ -723,10 +769,6 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         add("Layout", [&] { return WUPSConfigItemMultipleValues::CreateFromIndex(
                 LAYOUT_CONFIG_ID, "Button layout", 0, current,
                 layoutValues, &layoutItemChanged); });
-
-        if (IsGame(titleId) && pluginEnabled && (proMode == MODE_GAMEPAD || ncMode == MODE_GAMEPAD)) {
-            add("Status", [&] { return WUPSConfigItemStub::Create(SourceStatus()); });
-        }
 
         if (layoutResult == LAYOUT_NOT_FOUND) {
             add("Status", [&] { return WUPSConfigItemStub::Create("Layout file not found, using Built-in"); });
@@ -794,8 +836,8 @@ ON_APPLICATION_START() {
     gameStartTime = OSGetSystemTime();
     gyroChan = -1;
     gyroAttempts = 0;
-    gyroResult = 9;
-    gyroSeenExt = 0;
+    gyroLogCount = 0;
+    lastExt = lastFormat = lastMode = lastProbe = lastValid = -1;
     ForgetForcedFormats();
     LoadLayout();
 }
@@ -987,18 +1029,44 @@ static void UpdateSource() {
         }
 
         if (sourceChan >= 0) {
+            if (gyroChan >= 0) {
+                WPADExtensionType probed = WPAD_EXT_DEV_NOT_FOUND;
+                const int result = real_WPADProbe((WPADChan) sourceChan, &probed);
+                LogGyroChange("probe", result == 0 ? (int) probed : result, lastProbe);
+                LogGyroChange("mode", KPADGetMplsStatus((KPADChan) sourceChan), lastMode);
+            }
+
             static KPADStatus samples[16];      // too big for some games' stacks
             KPADError err = KPAD_ERROR_OK;
             const int32_t n = real_KPADReadEx((KPADChan) sourceChan, samples, std::size(samples), &err);
             // No new sample just means that nothing changed
             if (n > 0) {
                 const uint8_t ext = samples[0].extensionType;
-                if (ext < 32) gyroSeenExt |= 1u << ext;
+                if (ncMode == MODE_GAMEPAD) {
+                    LogGyroChange("extension", ext, lastExt);
+                    LogGyroChange("format", samples[0].format, lastFormat);
+                }
 
                 const bool isRemote = IsNunchuk(ext) || (ext == WPAD_EXT_MPLUS && sourceChan == gyroChan);
                 if (isRemote || IsSourceExtension(ext)) source = SourceFromSample(samples[0]);
+                LogGyroChange("gyro data", source.hasMotion, lastValid);
                 if (source.hasMotion) {
-                    gyroAttempts = 1;       // allows new attempts if it stops working later
+                    // Attempt 3 left out the Nunchuk. Now that the gyro runs, add it back.
+                    if (ext == WPAD_EXT_MPLUS && !gyroSwitchedToNunchuk) {
+                        gyroSwitchedToNunchuk = true;
+                        lastGyroAttempt = OSGetSystemTime();
+                        LogGyro("adding Nunchuk", 0);
+                        KPADEnableMpls((KPADChan) sourceChan, WPAD_MPLS_MODE_MPLS_NUNCHUK);
+                    } else if (ext == WPAD_EXT_MPLUS && !GyroStarting(sourceChan)) {
+                        // The Nunchuk did not come back. Its stick matters more than the gyro.
+                        LogGyro("gave up on gyro", 0);
+                        KPADDisableMpls((KPADChan) sourceChan);
+                        gyroChan = -1;
+                        gyroAttempts = GYRO_MAX_ATTEMPTS;
+                        source.hasMotion = false;
+                    } else if (IsNunchuk(ext)) {
+                        gyroAttempts = 1;   // allows new attempts if it stops working later
+                    }
                 } else if (isRemote) {
                     EnableGyro(sourceChan);
                 }
