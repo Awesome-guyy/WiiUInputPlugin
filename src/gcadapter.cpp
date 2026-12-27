@@ -170,7 +170,10 @@ static void ProtocolDone(uint32_t handle, int32_t error, uint8_t *, uint32_t, vo
 }
 
 static int32_t DeviceChanged(HIDClient *, HIDDevice *device, HIDAttachEvent event) {
-    const bool isAdapter = device->vid == ADAPTER_VID && device->pid == ADAPTER_PID;
+    // The Wii U passes the IDs on in USB byte order, so 057E:0337 arrives as 7E05:3703
+    const uint16_t vid = __builtin_bswap16(device->vid);
+    const uint16_t pid = __builtin_bswap16(device->pid);
+    const bool isAdapter = vid == ADAPTER_VID && pid == ADAPTER_PID;
 
     if (event != HID_DEVICE_ATTACH) {
         if (attached && device->handle == adapterHandle) {
@@ -181,7 +184,7 @@ static int32_t DeviceChanged(HIDClient *, HIDDevice *device, HIDAttachEvent even
         return HID_DEVICE_DETACH;
     }
 
-    Log("USB device %04X:%04X, interface %d, protocol %d", device->vid, device->pid, device->interfaceIndex, device->protocol);
+    Log("USB device %04X:%04X, interface %d, protocol %d", vid, pid, device->interfaceIndex, device->protocol);
     Log("  packet sizes: in %d, out %d", device->maxPacketSizeRx, device->maxPacketSizeTx);
     if (!isAdapter) {
         ++otherDevices;
