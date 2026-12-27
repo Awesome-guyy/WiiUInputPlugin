@@ -585,6 +585,14 @@ static const WUPSConfigItemMultipleValues::ValuePair kGamepadModeValues[] = {
     {MODE_CLASSIC,  "Classic Controller"},
 };
 
+template<size_t N>
+static void FixMode(int &mode, const WUPSConfigItemMultipleValues::ValuePair (&values)[N], Mode fallback) {
+    for (const auto &value : values) {
+        if ((int) value.value == mode) return;
+    }
+    mode = fallback;
+}
+
 // Layout choices shown in the menu. Entry 0 is the built-in layout, the rest are file names.
 static std::vector<std::string> layoutChoices;
 
@@ -659,34 +667,46 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
     configMenuOpen = true;
     WUPSConfigCategory root = WUPSConfigCategory(rootHandle);
 
-    try {
-        root.add(WUPSConfigItemBoolean::Create(ENABLE_CONFIG_ID, "WiiUInputPlugin",
-                                               true, pluginEnabled,
-                                               &boolItemChanged));
+    // If one item can't be created, show why and keep the rest of the menu usable
+    auto add = [&root](const char *name, auto create) {
+        try {
+            root.add(create());
+        } catch (std::exception &e) {
+            try {
+                root.add(WUPSConfigItemStub::Create(std::string(name) + ": " + e.what()));
+            } catch (std::exception &) {
+            }
+        }
+    };
 
-        root.add(WUPSConfigItemMultipleValues::CreateFromValue(
+    try {
+        add("WiiUInputPlugin", [&] { return WUPSConfigItemBoolean::Create(ENABLE_CONFIG_ID, "WiiUInputPlugin",
+                                               true, pluginEnabled,
+                                               &boolItemChanged); });
+
+        add("Classic Controller", [&] { return WUPSConfigItemMultipleValues::CreateFromValue(
                 CCMODE_CONFIG_ID, "Classic Controller as",
                 (int32_t) MODE_SIDEWAYS, (int32_t) ccMode,
-                kModeValues, &modeItemChanged));
+                kModeValues, &modeItemChanged); });
 
-        root.add(WUPSConfigItemMultipleValues::CreateFromValue(
+        add("Nunchuk", [&] { return WUPSConfigItemMultipleValues::CreateFromValue(
                 NCMODE_CONFIG_ID, "Wii Remote + Nunchuk as",
                 (int32_t) MODE_SIDEWAYS, (int32_t) ncMode,
-                kNunchukModeValues, &modeItemChanged));
+                kNunchukModeValues, &modeItemChanged); });
 
-        root.add(WUPSConfigItemMultipleValues::CreateFromValue(
+        add("Pro Controller", [&] { return WUPSConfigItemMultipleValues::CreateFromValue(
                 PROMODE_CONFIG_ID, "Pro Controller as",
                 (int32_t) MODE_OFF, (int32_t) proMode,
-                kProModeValues, &modeItemChanged));
+                kProModeValues, &modeItemChanged); });
 
-        root.add(WUPSConfigItemMultipleValues::CreateFromValue(
+        add("GamePad", [&] { return WUPSConfigItemMultipleValues::CreateFromValue(
                 GPMODE_CONFIG_ID, "GamePad as",
                 (int32_t) MODE_OFF, (int32_t) gpMode,
-                kGamepadModeValues, &modeItemChanged));
+                kGamepadModeValues, &modeItemChanged); });
 
-        root.add(WUPSConfigItemIntegerRange::Create(
+        add("Slot", [&] { return WUPSConfigItemIntegerRange::Create(
                 GPSLOT_CONFIG_ID, "GamePad controller slot",
-                1, gpSlot, 1, 7, &slotItemChanged));
+                1, gpSlot, 1, 7, &slotItemChanged); });
 
         FindLayouts();
         std::vector<WUPSConfigItemMultipleValues::ValuePair> layoutValues;
@@ -700,18 +720,18 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
             layoutValues.push_back({(uint32_t) i, name});
             if (layoutChoices[i] == layoutFile) current = (int) i;
         }
-        root.add(WUPSConfigItemMultipleValues::CreateFromIndex(
+        add("Layout", [&] { return WUPSConfigItemMultipleValues::CreateFromIndex(
                 LAYOUT_CONFIG_ID, "Button layout", 0, current,
-                layoutValues, &layoutItemChanged));
+                layoutValues, &layoutItemChanged); });
 
         if (IsGame(titleId) && pluginEnabled && (proMode == MODE_GAMEPAD || ncMode == MODE_GAMEPAD)) {
-            root.add(WUPSConfigItemStub::Create(SourceStatus()));
+            add("Status", [&] { return WUPSConfigItemStub::Create(SourceStatus()); });
         }
 
         if (layoutResult == LAYOUT_NOT_FOUND) {
-            root.add(WUPSConfigItemStub::Create("Layout file not found, using Built-in"));
+            add("Status", [&] { return WUPSConfigItemStub::Create("Layout file not found, using Built-in"); });
         } else if (layoutResult > 0) {
-            root.add(WUPSConfigItemStub::Create("Layout lines skipped (mistakes): " + std::to_string(layoutResult)));
+            add("Status", [&] { return WUPSConfigItemStub::Create("Layout lines skipped (mistakes): " + std::to_string(layoutResult)); });
         }
     } catch (std::exception &e) {
         return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;
@@ -746,6 +766,12 @@ INITIALIZE_PLUGIN() {
     WUPSStorageAPI::GetOrStoreDefault(GPMODE_CONFIG_ID, gpMode, (int) MODE_OFF);
     WUPSStorageAPI::GetOrStoreDefault(GPSLOT_CONFIG_ID, gpSlot, 1);
     gpSlot = std::clamp(gpSlot, 1, 7);
+
+    // Another version of the plugin may have saved a mode that this one doesn't have
+    FixMode(ccMode,  kModeValues,        MODE_SIDEWAYS);
+    FixMode(ncMode,  kNunchukModeValues, MODE_SIDEWAYS);
+    FixMode(proMode, kProModeValues,     MODE_OFF);
+    FixMode(gpMode,  kGamepadModeValues, MODE_OFF);
     WUPSStorageAPI::GetOrStoreDefault(LAYOUT_CONFIG_ID, layoutFile, std::string());
     WUPSStorageAPI::SaveStorage();
 
