@@ -5,6 +5,7 @@
 #include <malloc.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -17,6 +18,14 @@ constexpr uint8_t  REPORT_INPUT = 0x21;
 constexpr uint8_t  COMMAND_START = 0x13;
 constexpr uint32_t BUFFER_SIZE = 0x40;
 constexpr int MAX_ERRORS_IN_A_ROW = 20;
+
+// How far the sticks move from the middle. Slightly less than most controllers can do,
+// so that worn sticks reach the edge too.
+constexpr float STICK_RANGE = 95.0f;
+constexpr float C_STICK_RANGE = 88.0f;
+constexpr float STICK_DEAD_ZONE = 12.0f;
+constexpr int TRIGGER_PRESSED = 180;            // counts as pressed even without the click at the end
+constexpr int MAX_CENTER_OFFSET = 30;           // more than that means the stick was held while connecting
 
 struct LogEntry {
     OSTime time;
@@ -34,6 +43,19 @@ struct PadSummary {
 };
 static PadSummary summary[4];
 static GcPad pads[4];
+
+// The same for the game's threads. One value each, so that no lock is needed.
+constexpr uint32_t PAD_CONNECTED = 0x80000000;  // together with the buttons and triggers
+static std::atomic<uint32_t> sharedButtons[4], sharedSticks[4], sharedCenter[4];
+
+static uint32_t Pack(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+    return (uint32_t) a << 24 | (uint32_t) b << 16 | (uint32_t) c << 8 | d;
+}
+
+static void ForgetPads() {
+    memset(pads, 0, sizeof(pads));
+    for (auto &buttons : sharedButtons) buttons = 0;
+}
 
 static HIDClient client;
 static bool running = false;
@@ -97,7 +119,19 @@ static void HandleReport(const uint8_t *report, uint32_t size) {
         if (now[i].connected != pads[i].connected) {
             if (now[i].connected) Log("port %d: controller connected, type %02X", i + 1, raw[0]);
             else                  Log("port %d: controller gone", i + 1);
+
+            // Like a GameCube does: the position while connecting is the middle
+            uint8_t center[4];
+            for (int k = 0; k < 4; ++k) {
+                const int offset = raw[3 + k] - 128;
+                center[k] = offset >= -MAX_CENTER_OFFSET && offset <= MAX_CENTER_OFFSET ? raw[3 + k] : 128;
+            }
+            sharedCenter[i] = Pack(center[0], center[1], center[2], center[3]);
         }
+        sharedSticks[i]  = Pack(raw[3], raw[4], raw[5], raw[6]);
+        sharedButtons[i] = now[i].connected
+                         ? PAD_CONNECTED | (uint32_t) now[i].triggerL << 20 | (uint32_t) now[i].triggerR << 12 | now[i].hold
+                         : 0;
         if (now[i].connected) {
             const uint16_t pressed = now[i].hold & ~pads[i].hold;
             if (pressed) Log(nullptr, i + 1, pressed);
@@ -115,6 +149,42 @@ static void HandleReport(const uint8_t *report, uint32_t size) {
     }
 }
 
+static void ConvertStick(uint8_t x, uint8_t y, uint8_t centerX, uint8_t centerY, float range, float &outX, float &outY) {
+    const float dx = (float) (x - centerX), dy = (float) (y - centerY);
+    const float distance = sqrtf(dx * dx + dy * dy);
+    if (distance <= STICK_DEAD_ZONE) {
+        outX = outY = 0.0f;
+        return;
+    }
+    const float strength = std::min((distance - STICK_DEAD_ZONE) / (range - STICK_DEAD_ZONE), 1.0f);
+    outX = dx / distance * strength;
+    outY = dy / distance * strength;
+}
+
+bool GcRead(int port, GcInput &input) {
+    const uint32_t buttons = sharedButtons[port];
+    if (!(buttons & PAD_CONNECTED)) return false;
+
+    uint32_t hold = buttons & 0x0FFF;
+    if ((buttons >> 20 & 0xFF) >= TRIGGER_PRESSED) hold |= GC_L;
+    if ((buttons >> 12 & 0xFF) >= TRIGGER_PRESSED) hold |= GC_R;
+
+    // Combinations replace the buttons they are made of
+    constexpr uint32_t home = GC_L | GC_R | GC_START, minus = GC_Z | GC_START;
+    if ((hold & home) == home)        hold = (hold & ~home) | GC_L_R_START;
+    else if ((hold & minus) == minus) hold = (hold & ~minus) | GC_Z_START;
+    input.hold = hold;
+
+    const uint32_t s = sharedSticks[port], c = sharedCenter[port];
+    ConvertStick(s >> 24, s >> 16, c >> 24, c >> 16, STICK_RANGE,   input.lx, input.ly);
+    ConvertStick(s >> 8,  s,       c >> 8,  c,       C_STICK_RANGE, input.cx, input.cy);
+    return true;
+}
+
+uint32_t GcReportCount() {
+    return reportCount;
+}
+
 static bool IsCurrent(uint32_t handle, void *context) {
     return attached && handle == adapterHandle && (uint32_t) (uintptr_t) context == session;
 }
@@ -126,6 +196,7 @@ static void ReadNext(uint32_t handle, void *context) {
     if (res < 0) {
         Log("read could not start: %d", res);
         gaveUp = true;
+        ForgetPads();
     }
 }
 
@@ -141,6 +212,7 @@ static void ReadDone(uint32_t handle, int32_t error, uint8_t *buffer, uint32_t s
         if (++errorsInARow >= MAX_ERRORS_IN_A_ROW) {
             Log("gave up reading after %d errors in a row", errorsInARow);
             gaveUp = true;
+            ForgetPads();
             return;
         }
     }
@@ -178,7 +250,7 @@ static int32_t DeviceChanged(HIDClient *, HIDDevice *device, HIDAttachEvent even
     if (event != HID_DEVICE_ATTACH) {
         if (attached && device->handle == adapterHandle) {
             attached = false;
-            memset(pads, 0, sizeof(pads));
+            ForgetPads();
             Log("adapter unplugged");
         }
         return HID_DEVICE_DETACH;
@@ -223,7 +295,7 @@ void GcReset() {
     attached = gaveUp = false;
     adapterHandle = reportCount = errorCount = otherDevices = 0;
     lastOddSize = 0;
-    memset(pads, 0, sizeof(pads));
+    ForgetPads();
     memset(summary, 0, sizeof(summary));
     entryCount = 0;
     resetTime = OSGetSystemTime();
@@ -254,6 +326,7 @@ void GcStop() {
     running = false;
     ++session;
     attached = false;
+    ForgetPads();
     Log("stopped: %d", HIDDelClient(&client));
 }
 
@@ -290,7 +363,7 @@ static void WriteBytes(FILE *file, const char *title, const uint8_t *data, uint3
     fprintf(file, "\n");
 }
 
-bool GcSaveLog(const char *path, uint32_t titleId) {
+bool GcSaveLog(const char *path, uint32_t titleId, const std::string &extra) {
     FILE *file = fopen(path, "w");
     if (!file) return false;
 
@@ -299,6 +372,7 @@ bool GcSaveLog(const char *path, uint32_t titleId) {
     const int ms = reports > 1 ? (int) OSTicksToMilliseconds(lastReportTime - firstReportTime) : 0;
     fprintf(file, "reports: %u (%u per second), read errors: %u\n", (unsigned) reports,
             ms > 0 ? (unsigned) ((uint64_t) reports * 1000 / ms) : 0, (unsigned) errorCount);
+    fprintf(file, "%s\n", extra.c_str());
     if (reports > 0)     WriteBytes(file, "first report", firstReport, GC_REPORT_SIZE);
     if (lastOddSize > 0) WriteBytes(file, "unexpected report", lastOddReport, lastOddSize);
 

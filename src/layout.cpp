@@ -1,4 +1,5 @@
 #include "layout.h"
+#include "gcadapter.h"
 
 #include <padscore/wpad.h>
 #include <vpad/input.h>
@@ -253,6 +254,38 @@ static constexpr Mapping kNunchukGamepad[] = {
     {"MINUS", WPAD_BUTTON_MINUS, VPAD_BUTTON_MINUS},
 };
 
+static constexpr Mapping kGamecubeSideways[] = {
+    {"UP",       GC_UP,       WPAD_BUTTON_RIGHT},
+    {"DOWN",     GC_DOWN,     WPAD_BUTTON_LEFT},
+    {"LEFT",     GC_LEFT,     WPAD_BUTTON_UP},
+    {"RIGHT",    GC_RIGHT,    WPAD_BUTTON_DOWN},
+    {"A",        GC_A,        WPAD_BUTTON_2},
+    {"B",        GC_B,        WPAD_BUTTON_1},
+    {"X",        GC_X,        WPAD_BUTTON_A},
+    {"Y",        GC_Y,        WPAD_BUTTON_B},
+    {"L",        GC_L,        0},
+    {"R",        GC_R,        LAYOUT_SHAKE},
+    {"Z",        GC_Z,        0},
+    {"START",    GC_START,    WPAD_BUTTON_PLUS},
+    {"Z+START",  GC_Z_START,  WPAD_BUTTON_MINUS},
+};
+
+static constexpr Mapping kGamecubePro[] = {
+    {"UP",       GC_UP,       WPAD_PRO_BUTTON_UP},
+    {"DOWN",     GC_DOWN,     WPAD_PRO_BUTTON_DOWN},
+    {"LEFT",     GC_LEFT,     WPAD_PRO_BUTTON_LEFT},
+    {"RIGHT",    GC_RIGHT,    WPAD_PRO_BUTTON_RIGHT},
+    {"A",        GC_A,        WPAD_PRO_BUTTON_A},
+    {"B",        GC_B,        WPAD_PRO_BUTTON_B},
+    {"X",        GC_X,        WPAD_PRO_BUTTON_X},
+    {"Y",        GC_Y,        WPAD_PRO_BUTTON_Y},
+    {"L",        GC_L,        WPAD_PRO_BUTTON_ZL},
+    {"R",        GC_R,        WPAD_PRO_BUTTON_ZR},
+    {"Z",        GC_Z,        WPAD_PRO_BUTTON_R},
+    {"START",    GC_START,    WPAD_PRO_BUTTON_PLUS},
+    {"Z+START",  GC_Z_START,  WPAD_PRO_BUTTON_MINUS},
+};
+
 constexpr int MAX_MAPPINGS = 16;
 
 struct Section {
@@ -280,6 +313,8 @@ static constexpr Section kSections[] = {
     MakeSection("gamepad_classic",  kGamepadClassic,  kClassicButtons),
     MakeSection("pro_gamepad",      kProGamepad,      kGamepadButtons),
     MakeSection("nunchuk_gamepad",  kNunchukGamepad,  kGamepadButtons),
+    MakeSection("gamecube_sideways", kGamecubeSideways, kRemoteButtons),
+    MakeSection("gamecube_pro",      kGamecubePro,      kProButtons),
 };
 static_assert(std::size(kSections) == LAYOUT_SECTION_COUNT);
 
