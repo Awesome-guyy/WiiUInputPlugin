@@ -56,7 +56,7 @@ Set **Pro Controller as** or **Wii Remote + Nunchuk as** to **GamePad (experimen
 - Keep the real GamePad turned on. It keeps working at the same time, so you can still use its touch screen.
 - Only the first matching controller is used, and it stops controlling anything else in the game.
 - A Wii Remote needs MotionPlus (built into the Wii Remote Plus) for gyro. Without it, only the buttons and stick work.
-- When the gyro turns on, keep the remote still for a moment. Point it at the TV like normal.
+- The gyro can take about 10 seconds to turn on. Keep the remote still and point it at the TV like normal. The plugin settings show whether it works.
 - In games that don't use other controllers themselves, it takes about 5 seconds to start working.
 - There is no rumble, and no right stick on the Wii Remote + Nunchuk.
 - The Wii Remote + Nunchuk uses the same buttons as in Pro Controller mode by default. `Layouts/Splatoon.ini` has buttons made for Splatoon.
@@ -77,7 +77,7 @@ ZR = SHAKE
 - `SHAKE` works in the Sideways Remote modes only. It is experimental and may not work in every game.
 
 # Building
-GitHub builds the plugin on every push. Open the **Actions** tab, pick the newest run and download **WiiUInputPlugin** at the bottom of the page.
+GitHub builds the plugin on every push. Open the **Actions** tab, pick the newest run and download **WiiUInputPlugin** at the bottom of the page. When a new version number reaches `main`, it is also published as a release.
 
 Building needs wut 1.9.2 or newer. To build it yourself with Docker, which includes everything:
 ```bash

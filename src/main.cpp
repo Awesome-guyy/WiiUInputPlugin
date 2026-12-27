@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -93,8 +94,12 @@ static int gyroChan = -1;               // channel this plugin turned MotionPlus
 static int gyroAttempts = 0;
 static OSTime lastGyroAttempt = 0;
 
+// Shown in the config menu to find out why the gyro does not start
+static int gyroResult = 9;              // what the controller library reported last, 9 = nothing yet
+static uint32_t gyroSeenExt = 0;        // bit N is set once the remote reported extension type N
+
 constexpr uint32_t KPAD_WAIT_MS = 5000;         // time a game gets to start the library itself
-constexpr uint32_t GYRO_RETRY_MS = 3000;
+constexpr uint32_t GYRO_START_MS = 10000;        // time MotionPlus gets to start
 constexpr int GYRO_MAX_ATTEMPTS = 3;            // each one interrupts input for a moment
 
 constexpr float STICK_THRESHOLD = 0.5f;
@@ -481,14 +486,20 @@ static SourceState SourceFromSample(const KPADStatus &k) {
     } else {
         s.hold = LayoutConvert(LAYOUT_NUNCHUK_GAMEPAD, k.hold);
         if (k.hold & WPAD_BUTTON_HOME) s.hold |= VPAD_BUTTON_HOME;
-        s.lx = k.nunchuk.stick.x;
-        s.ly = k.nunchuk.stick.y;
+        if (IsNunchuk(k.extensionType)) {
+            s.lx = k.nunchuk.stick.x;
+            s.ly = k.nunchuk.stick.y;
+        }
     }
     s.hold |= GamepadStickEmulation(s.lx, s.ly, s.rx, s.ry);
 
+    // The library leaves everything at zero if it could not calculate anything
+    const KPADVec3D &up = k.mplus.dir.y;
+    const bool gyroValid = up.x != 0.0f || up.y != 0.0f || up.z != 0.0f;
+
     // Pointing the remote at the TV equals holding the GamePad flat with its top edge towards the TV.
     // Both use the same axes and units then, so the values can be copied as they are.
-    if (k.extensionType == WPAD_EXT_MPLUS_NUNCHUK) {
+    if (gyroValid && (k.extensionType == WPAD_EXT_MPLUS_NUNCHUK || k.extensionType == WPAD_EXT_MPLUS)) {
         s.hasMotion    = true;
         s.acc          = k.acc;
         s.accMagnitude = k.accMagnitude;
@@ -498,21 +509,53 @@ static SourceState SourceFromSample(const KPADStatus &k) {
     return s;
 }
 
-// Games made for the GamePad never turn on MotionPlus, so do it for them
+static void GyroCallback(KPADChan, KPADControlMplsStatus status) {
+    gyroResult = status;
+}
+
+// Is MotionPlus still starting on this channel? The remote reports other extension types meanwhile.
+static bool GyroStarting(int chan) {
+    return chan == gyroChan && gyroAttempts > 0 && !MsPassedSince(lastGyroAttempt, GYRO_START_MS);
+}
+
+// Games made for the GamePad never turn on MotionPlus, so do it for them.
+// Call this for every sample without gyro data.
 static void EnableGyro(int chan) {
-    if (gyroAttempts >= GYRO_MAX_ATTEMPTS) return;     // probably a remote without MotionPlus
-    if (gyroAttempts > 0 && !MsPassedSince(lastGyroAttempt, GYRO_RETRY_MS)) return;
+    if (GyroStarting(chan)) return;
+    if (gyroAttempts >= GYRO_MAX_ATTEMPTS) {
+        // Probably a remote without MotionPlus. Turn it off again so that the Nunchuk surely works.
+        if (gyroChan >= 0) KPADDisableMpls((KPADChan) gyroChan);
+        gyroChan = -1;
+        return;
+    }
 
     // Without this memory the library does not calculate any gyro data. It is kept for later games.
     static void *workArea = nullptr;
     if (!workArea) workArea = memalign(0x40, KPADGetMplsWorkSize());
     if (!workArea) return;
-    if (gyroChan < 0) KPADSetMplsWorkarea(workArea);
 
+    if (gyroAttempts > 0 && gyroChan >= 0) KPADDisableMpls((KPADChan) gyroChan);
+    KPADSetMplsWorkarea(workArea);
+    KPADSetControlMplsCallback((KPADChan) chan, GyroCallback);
     KPADEnableMpls((KPADChan) chan, WPAD_MPLS_MODE_MPLS_NUNCHUK);
     gyroChan = chan;
     lastGyroAttempt = OSGetSystemTime();
     ++gyroAttempts;
+}
+
+// One line for the config menu
+static std::string SourceStatus() {
+    if (sourceChan < 0) return "GamePad replacement: no controller found";
+    if (ncMode != MODE_GAMEPAD) return "GamePad replacement: connected";
+    if (source.hasMotion) return "GamePad replacement: connected, gyro works";
+
+    WPADExtensionType ext = WPAD_EXT_DEV_NOT_FOUND;
+    WPADProbe((WPADChan) sourceChan, &ext);
+    char text[80];
+    snprintf(text, sizeof(text), "No gyro. Code: E%d M%d A%d R%d B%d S%X",
+             (int) ext, (int) KPADGetMplsStatus((KPADChan) sourceChan), gyroAttempts, gyroResult,
+             (int) WPADIsMplsIntegrated((WPADChan) sourceChan), (unsigned) gyroSeenExt);
+    return text;
 }
 
 // ---- Config menu ----
@@ -661,6 +704,10 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
                 LAYOUT_CONFIG_ID, "Button layout", 0, current,
                 layoutValues, &layoutItemChanged));
 
+        if (IsGame(titleId) && pluginEnabled && (proMode == MODE_GAMEPAD || ncMode == MODE_GAMEPAD)) {
+            root.add(WUPSConfigItemStub::Create(SourceStatus()));
+        }
+
         if (layoutResult == LAYOUT_NOT_FOUND) {
             root.add(WUPSConfigItemStub::Create("Layout file not found, using Built-in"));
         } else if (layoutResult > 0) {
@@ -721,6 +768,8 @@ ON_APPLICATION_START() {
     gameStartTime = OSGetSystemTime();
     gyroChan = -1;
     gyroAttempts = 0;
+    gyroResult = 9;
+    gyroSeenExt = 0;
     ForgetForcedFormats();
     LoadLayout();
 }
@@ -903,7 +952,7 @@ static void UpdateSource() {
             WPADExtensionType ext;
             return !IsGamepadChan(chan) && real_WPADProbe((WPADChan) chan, &ext) == 0 && IsSourceExtension(ext);
         };
-        if (sourceChan < 0 || !fits(sourceChan)) {
+        if (sourceChan < 0 || (!fits(sourceChan) && !GyroStarting(sourceChan))) {
             source = {};
             sourceChan = -1;
             for (int chan = 0; chan <= 6 && sourceChan < 0; ++chan) {
@@ -916,11 +965,15 @@ static void UpdateSource() {
             KPADError err = KPAD_ERROR_OK;
             const int32_t n = real_KPADReadEx((KPADChan) sourceChan, samples, std::size(samples), &err);
             // No new sample just means that nothing changed
-            if (n > 0 && IsSourceExtension(samples[0].extensionType)) {
-                source = SourceFromSample(samples[0]);
+            if (n > 0) {
+                const uint8_t ext = samples[0].extensionType;
+                if (ext < 32) gyroSeenExt |= 1u << ext;
+
+                const bool isRemote = IsNunchuk(ext) || (ext == WPAD_EXT_MPLUS && sourceChan == gyroChan);
+                if (isRemote || IsSourceExtension(ext)) source = SourceFromSample(samples[0]);
                 if (source.hasMotion) {
-                    gyroAttempts = 0;
-                } else if (samples[0].extensionType == WPAD_EXT_NUNCHUK) {
+                    gyroAttempts = 1;       // allows new attempts if it stops working later
+                } else if (isRemote) {
                     EnableGyro(sourceChan);
                 }
             }
