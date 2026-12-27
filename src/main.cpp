@@ -164,13 +164,16 @@ static bool UsesGcAdapter(uint64_t id) {
     return id == 0x0005000010110E00 || id == 0x0005000010144F00 || id == 0x0005000010145000;
 }
 
-// Starts or stops watching the GameCube adapter, depending on the settings
+// Starts or stops watching the GameCube adapter. It only watches, so the main switch doesn't matter.
 static void UpdateGcTest() {
-    if (!gcTest || !pluginEnabled || !IsGame(titleId)) {
+    if (!IsGame(titleId)) return;
+    if (!gcTest) {
+        GcNote("test is switched off");
         GcStop();
     } else if (UsesGcAdapter(titleId)) {
         GcNote("not started, this game uses the adapter itself");
     } else {
+        GcNote(pluginEnabled ? "test is on, main switch is on" : "test is on, main switch is off");
         GcStart();
     }
 }
