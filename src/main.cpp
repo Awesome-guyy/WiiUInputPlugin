@@ -97,7 +97,9 @@ static int gyroChan = -1;               // channel this plugin turned MotionPlus
 static int gyroAttempts = 0;
 static OSTime lastGyroAttempt = 0;
 
-static bool gyroSwitchedToNunchuk = false;
+static std::atomic<bool> gyroStarted = false;   // has the library reacted to the last attempt?
+static int gyroPlugIns = 0;             // attempts made because a Nunchuk was just plugged in
+static int gyroLastExt = -1;            // extension of the last sample, to notice that
 
 // What happened while starting the gyro, to find out why it fails. Saved to the SD card by the config menu.
 struct GyroEvent {
@@ -105,11 +107,12 @@ struct GyroEvent {
     const char *what;
     int value;
 };
-static GyroEvent gyroLog[96];
-static uint32_t gyroLogCount = 0;       // when full, new events are dropped: the start is what matters
+static GyroEvent gyroLog[160];
+static std::atomic<uint32_t> gyroLogCount = 0;       // when full, new events are dropped: the start is what matters
 
 static void LogGyro(const char *what, int value) {
-    if (gyroLogCount < std::size(gyroLog)) gyroLog[gyroLogCount++] = {OSGetSystemTime(), what, value};
+    const uint32_t i = gyroLogCount.fetch_add(1);       // the library's callback runs on another thread
+    if (i < std::size(gyroLog)) gyroLog[i] = {OSGetSystemTime(), what, value};
 }
 
 // Only logs if the value is different from last time
@@ -120,8 +123,11 @@ static void LogGyroChange(const char *what, int value, int &last) {
 static int lastExt, lastFormat, lastMode, lastProbe, lastValid;
 
 constexpr uint32_t KPAD_WAIT_MS = 5000;         // time a game gets to start the library itself
-constexpr uint32_t GYRO_START_MS = 10000;        // time MotionPlus gets to start
-constexpr int GYRO_MAX_ATTEMPTS = 3;            // each one interrupts input for a moment
+constexpr uint32_t GYRO_START_MS = 10000;       // time MotionPlus gets to start
+constexpr uint32_t GYRO_REACT_MS = 1000;        // time the library gets to react. It ignores some attempts.
+constexpr uint32_t GYRO_REPLUG_MS = 3000;       // the Nunchuk may vanish for a moment while MotionPlus starts
+constexpr int GYRO_MAX_ATTEMPTS = 5;
+constexpr int GYRO_MAX_PLUG_INS = 6;            // in case turning it on makes the Nunchuk reconnect every time
 
 constexpr float STICK_THRESHOLD = 0.5f;
 
@@ -532,11 +538,16 @@ static SourceState SourceFromSample(const KPADStatus &k) {
 
 static void GyroCallback(KPADChan, KPADControlMplsStatus status) {
     LogGyro("library callback", status);
+    gyroStarted = status >= 0;      // negative: failed
+}
+
+static void GyroDirectCallback(WPADChan, WPADError status) {
+    LogGyro("direct callback", status);
 }
 
 // Is MotionPlus still starting on this channel? The remote reports other extension types meanwhile.
 static bool GyroStarting(int chan) {
-    return chan == gyroChan && gyroAttempts > 0 && !MsPassedSince(lastGyroAttempt, GYRO_START_MS);
+    return chan == gyroChan && gyroAttempts > 0 && !MsPassedSince(lastGyroAttempt, gyroStarted ? GYRO_START_MS : GYRO_REACT_MS);
 }
 
 // Games made for the GamePad never turn on MotionPlus, so do it for them.
@@ -559,19 +570,41 @@ static void EnableGyro(int chan) {
         if (!workArea) LogGyro("out of memory", 0);
     }
 
-    // Each attempt tries something different, as it is unknown what a game's setup needs:
-    // 1. just turn it on, 2. reset the library first, 3. without the Nunchuk (which is added back once it runs)
+    // The library ignores the plain way unless the Nunchuk was just plugged in, so try others after it.
+    // Asking for the Nunchuk as well is enough: the gyro starts alone and the Nunchuk follows by itself.
     ++gyroAttempts;
     LogGyro("attempt", gyroAttempts);
-    LogGyro("MotionPlus built in", WPADIsMplsIntegrated((WPADChan) chan));
-    if (gyroAttempts > 1 && gyroChan >= 0) KPADDisableMpls((KPADChan) gyroChan);
+    if (gyroAttempts == 1) LogGyro("MotionPlus built in", WPADIsMplsIntegrated((WPADChan) chan));
     if (workArea) KPADSetMplsWorkarea(workArea);
-    if (gyroAttempts == 2) KPADReset();
     KPADSetControlMplsCallback((KPADChan) chan, GyroCallback);
-    KPADEnableMpls((KPADChan) chan, gyroAttempts == 3 ? WPAD_MPLS_MODE_MPLS_ONLY : WPAD_MPLS_MODE_MPLS_NUNCHUK);
+
     gyroChan = chan;
+    gyroStarted = false;
     lastGyroAttempt = OSGetSystemTime();
-    gyroSwitchedToNunchuk = false;
+    switch (gyroAttempts) {
+        case 2: KPADEnableDPD((KPADChan) chan); break;                              // pointer on first
+        case 3: WPADSetDataFormat((WPADChan) chan, WPAD_FMT_CORE_ACC_DPD); break;   // like without a Nunchuk
+        case 4: KPADReset(); break;
+        default: break;
+    }
+    if (gyroAttempts < GYRO_MAX_ATTEMPTS) {
+        KPADEnableMpls((KPADChan) chan, WPAD_MPLS_MODE_MPLS_NUNCHUK);
+    } else {
+        // Skip KPAD, which is the part that ignores the attempts
+        gyroStarted = true;
+        WPADiControlMpls((WPADChan) chan, WPAD_MPLS_MODE_MPLS_NUNCHUK, GyroDirectCallback);
+    }
+}
+
+// MotionPlus starts most reliably right after a Nunchuk was plugged in, so use that moment
+static void NoticeNunchuk(int ext) {
+    const bool pluggedIn = ext == WPAD_EXT_NUNCHUK && gyroLastExt != WPAD_EXT_NUNCHUK;
+    gyroLastExt = ext;
+    if (!pluggedIn || gyroPlugIns >= GYRO_MAX_PLUG_INS) return;
+    if (gyroStarted && !MsPassedSince(lastGyroAttempt, GYRO_REPLUG_MS)) return;
+    ++gyroPlugIns;
+    gyroAttempts = 0;
+    LogGyro("Nunchuk plugged in", gyroPlugIns);
 }
 
 // One line for the config menu
@@ -581,7 +614,7 @@ static std::string SourceStatus() {
     if (sourceChan < 0)     return "Status: no controller to use as GamePad";
     if (source.hasMotion)   return "Status: controller connected, gyro works";
     if (ncMode != MODE_GAMEPAD) return "Status: controller connected";
-    if (gyroAttempts >= GYRO_MAX_ATTEMPTS && !GyroStarting(gyroChan)) return "Status: controller connected, gyro failed";
+    if (gyroAttempts >= GYRO_MAX_ATTEMPTS && !GyroStarting(gyroChan)) return "Status: controller connected, no gyro. Replug the Nunchuk";
     return "Status: controller connected, gyro attempt " + std::to_string(gyroAttempts) + " of " + std::to_string(GYRO_MAX_ATTEMPTS);
 }
 
@@ -591,7 +624,7 @@ static void SaveGyroLog() {
     FILE *file = fopen(GYRO_LOG_FILE, "w");
     if (!file) return;
     fprintf(file, "WiiUInputPlugin gyro log, game %08X\n%s\n", (unsigned) titleId, SourceStatus().c_str());
-    for (uint32_t i = 0; i < gyroLogCount; ++i) {
+    for (uint32_t i = 0; i < std::min<uint32_t>(gyroLogCount, std::size(gyroLog)); ++i) {
         const int ms = (int) OSTicksToMilliseconds(gyroLog[i].time - gameStartTime);
         fprintf(file, "%d.%03d s  %s: %d\n", ms / 1000, ms % 1000, gyroLog[i].what, gyroLog[i].value);
     }
@@ -793,6 +826,7 @@ void ConfigMenuClosedCallback() {
     }
     sourceChan = -1;
     gyroAttempts = 0;
+    gyroPlugIns = 0;
     resyncMergedHold = true;
     configMenuOpen = false;
 }
@@ -836,6 +870,9 @@ ON_APPLICATION_START() {
     gameStartTime = OSGetSystemTime();
     gyroChan = -1;
     gyroAttempts = 0;
+    gyroPlugIns = 0;
+    gyroStarted = false;
+    gyroLastExt = -1;
     gyroLogCount = 0;
     lastExt = lastFormat = lastMode = lastProbe = lastValid = -1;
     ForgetForcedFormats();
@@ -1023,6 +1060,7 @@ static void UpdateSource() {
         if (sourceChan < 0 || (!fits(sourceChan) && !GyroStarting(sourceChan))) {
             source = {};
             sourceChan = -1;
+            gyroLastExt = -1;
             for (int chan = 0; chan <= 6 && sourceChan < 0; ++chan) {
                 if (fits(chan)) sourceChan = chan;
             }
@@ -1051,14 +1089,8 @@ static void UpdateSource() {
                 if (isRemote || IsSourceExtension(ext)) source = SourceFromSample(samples[0]);
                 LogGyroChange("gyro data", source.hasMotion, lastValid);
                 if (source.hasMotion) {
-                    // Attempt 3 left out the Nunchuk. Now that the gyro runs, add it back.
-                    if (ext == WPAD_EXT_MPLUS && !gyroSwitchedToNunchuk) {
-                        gyroSwitchedToNunchuk = true;
-                        lastGyroAttempt = OSGetSystemTime();
-                        LogGyro("adding Nunchuk", 0);
-                        KPADEnableMpls((KPADChan) sourceChan, WPAD_MPLS_MODE_MPLS_NUNCHUK);
-                    } else if (ext == WPAD_EXT_MPLUS && !GyroStarting(sourceChan)) {
-                        // The Nunchuk did not come back. Its stick matters more than the gyro.
+                    if (ext == WPAD_EXT_MPLUS && !GyroStarting(sourceChan)) {
+                        // The Nunchuk did not follow. Its stick matters more than the gyro.
                         LogGyro("gave up on gyro", 0);
                         KPADDisableMpls((KPADChan) sourceChan);
                         gyroChan = -1;
@@ -1066,9 +1098,13 @@ static void UpdateSource() {
                         source.hasMotion = false;
                     } else if (IsNunchuk(ext)) {
                         gyroAttempts = 1;   // allows new attempts if it stops working later
+                        gyroPlugIns = 0;
                     }
                 } else if (isRemote) {
+                    NoticeNunchuk(ext);
                     EnableGyro(sourceChan);
+                } else {
+                    gyroLastExt = ext;
                 }
             }
         }

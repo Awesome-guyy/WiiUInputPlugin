@@ -56,7 +56,7 @@ Set **Pro Controller as** or **Wii Remote + Nunchuk as** to **GamePad (experimen
 - Keep the real GamePad turned on. It keeps working at the same time, so you can still use its touch screen.
 - Only the first matching controller is used, and it stops controlling anything else in the game.
 - A Wii Remote needs MotionPlus (built into the Wii Remote Plus) for gyro. Without it, only the buttons and stick work.
-- The gyro can take about 10 seconds to turn on. Keep the remote still and point it at the TV like normal. The top line of the plugin settings shows whether it works. Opening them also saves details to `sd:/WiiUInputPlugin/gyro-log.txt`.
+- The gyro can take about 10 seconds to turn on. Keep the remote still and point it at the TV like normal. If it does not turn on, unplug the Nunchuk in the game and plug it back in. The top line of the plugin settings shows whether it works. Opening them also saves details to `sd:/WiiUInputPlugin/gyro-log.txt`.
 - In games that don't use other controllers themselves, it takes about 5 seconds to start working.
 - There is no rumble, and no right stick on the Wii Remote + Nunchuk.
 - The Wii Remote + Nunchuk uses the same buttons as in Pro Controller mode by default. `Layouts/Splatoon.ini` has buttons made for Splatoon.
