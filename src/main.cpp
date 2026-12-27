@@ -128,7 +128,7 @@ static int lastExt, lastFormat, lastMode, lastProbe, lastValid;
 
 constexpr uint32_t KPAD_WAIT_MS = 5000;         // time a game gets to start the library itself
 constexpr uint32_t GYRO_START_MS = 10000;       // time MotionPlus gets to start
-constexpr uint32_t GYRO_REACT_MS = 1000;        // time the library gets to react. It ignores some attempts.
+constexpr uint32_t GYRO_REACT_MS = 1000;        // time the library gets to react to an attempt
 constexpr uint32_t GYRO_REPLUG_MS = 3000;       // the Nunchuk may vanish for a moment while MotionPlus starts
 constexpr int GYRO_MAX_ATTEMPTS = 5;
 constexpr int GYRO_MAX_PLUG_INS = 6;            // in case turning it on makes the Nunchuk reconnect every time
@@ -579,7 +579,7 @@ static void EnableGyro(int chan) {
         if (!workArea) LogGyro("out of memory", 0);
     }
 
-    // The library ignores the plain way unless the Nunchuk was just plugged in, so try others after it.
+    // The plain way is enough in Splatoon now that the game can't undo it. The others are for other games.
     // Asking for the Nunchuk as well is enough: the gyro starts alone and the Nunchuk follows by itself.
     ++gyroAttempts;
     LogGyro("attempt", gyroAttempts);
@@ -599,13 +599,13 @@ static void EnableGyro(int chan) {
     if (gyroAttempts < GYRO_MAX_ATTEMPTS) {
         real_KPADEnableMpls((KPADChan) chan, WPAD_MPLS_MODE_MPLS_NUNCHUK);
     } else {
-        // Skip KPAD, which is the part that ignores the attempts
+        // Skip KPAD and ask the lower level library
         gyroStarted = true;
         WPADiControlMpls((WPADChan) chan, WPAD_MPLS_MODE_MPLS_NUNCHUK, GyroDirectCallback);
     }
 }
 
-// MotionPlus starts most reliably right after a Nunchuk was plugged in, so use that moment
+// Start over with new attempts when a Nunchuk is plugged in
 static void NoticeNunchuk(int ext) {
     const bool pluggedIn = ext == WPAD_EXT_NUNCHUK && gyroLastExt != WPAD_EXT_NUNCHUK;
     gyroLastExt = ext;
