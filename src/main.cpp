@@ -120,6 +120,10 @@ static void LogGyroChange(const char *what, int value, int &last) {
     if (value != last) LogGyro(what, value);
     last = value;
 }
+
+// How often the game (or the library itself) used functions that can turn MotionPlus off
+static std::atomic<uint32_t> disableCalls, enableCalls, resetCalls, initCalls;
+
 static int lastExt, lastFormat, lastMode, lastProbe, lastValid;
 
 constexpr uint32_t KPAD_WAIT_MS = 5000;         // time a game gets to start the library itself
@@ -536,6 +540,11 @@ static SourceState SourceFromSample(const KPADStatus &k) {
     return s;
 }
 
+// The original functions, for this plugin's own calls (the hooks are further down)
+extern void (*real_KPADEnableMpls)(KPADChan, KPADMplsMode) __attribute__((section(".data")));
+extern void (*real_KPADDisableMpls)(KPADChan) __attribute__((section(".data")));
+extern void (*real_KPADReset)() __attribute__((section(".data")));
+
 static void GyroCallback(KPADChan, KPADControlMplsStatus status) {
     LogGyro("library callback", status);
     gyroStarted = status >= 0;      // negative: failed
@@ -556,7 +565,7 @@ static void EnableGyro(int chan) {
     if (GyroStarting(chan)) return;
     if (gyroAttempts >= GYRO_MAX_ATTEMPTS) {
         // Probably a remote without MotionPlus. Turn it off again so that the Nunchuk surely works.
-        if (gyroChan >= 0) KPADDisableMpls((KPADChan) gyroChan);
+        if (gyroChan >= 0) real_KPADDisableMpls((KPADChan) gyroChan);
         gyroChan = -1;
         return;
     }
@@ -584,11 +593,11 @@ static void EnableGyro(int chan) {
     switch (gyroAttempts) {
         case 2: KPADEnableDPD((KPADChan) chan); break;                              // pointer on first
         case 3: WPADSetDataFormat((WPADChan) chan, WPAD_FMT_CORE_ACC_DPD); break;   // like without a Nunchuk
-        case 4: KPADReset(); break;
+        case 4: real_KPADReset(); break;
         default: break;
     }
     if (gyroAttempts < GYRO_MAX_ATTEMPTS) {
-        KPADEnableMpls((KPADChan) chan, WPAD_MPLS_MODE_MPLS_NUNCHUK);
+        real_KPADEnableMpls((KPADChan) chan, WPAD_MPLS_MODE_MPLS_NUNCHUK);
     } else {
         // Skip KPAD, which is the part that ignores the attempts
         gyroStarted = true;
@@ -624,6 +633,8 @@ static void SaveGyroLog() {
     FILE *file = fopen(GYRO_LOG_FILE, "w");
     if (!file) return;
     fprintf(file, "WiiUInputPlugin gyro log, game %08X\n%s\n", (unsigned) titleId, SourceStatus().c_str());
+    fprintf(file, "calls by the game: disable %u, enable %u, reset %u, init %u\n",
+            (unsigned) disableCalls, (unsigned) enableCalls, (unsigned) resetCalls, (unsigned) initCalls);
     for (uint32_t i = 0; i < std::min<uint32_t>(gyroLogCount, std::size(gyroLog)); ++i) {
         const int ms = (int) OSTicksToMilliseconds(gyroLog[i].time - gameStartTime);
         fprintf(file, "%d.%03d s  %s: %d\n", ms / 1000, ms % 1000, gyroLog[i].what, gyroLog[i].value);
@@ -821,7 +832,7 @@ void ConfigMenuClosedCallback() {
 
     // The controllers or their modes may have changed, so look for the GamePad replacement again
     if (gyroChan >= 0 && (ncMode != MODE_GAMEPAD || !pluginEnabled)) {
-        KPADDisableMpls((KPADChan) gyroChan);
+        real_KPADDisableMpls((KPADChan) gyroChan);
         gyroChan = -1;
     }
     sourceChan = -1;
@@ -874,6 +885,7 @@ ON_APPLICATION_START() {
     gyroStarted = false;
     gyroLastExt = -1;
     gyroLogCount = 0;
+    disableCalls = enableCalls = resetCalls = initCalls = 0;
     lastExt = lastFormat = lastMode = lastProbe = lastValid = -1;
     ForgetForcedFormats();
     LoadLayout();
@@ -882,6 +894,7 @@ ON_APPLICATION_START() {
 // Give the GamePad back while the game shuts down
 ON_APPLICATION_REQUESTS_EXIT() {
     titleId = 0;
+    gyroChan = -1;      // from now on the game may turn MotionPlus off
 }
 
 // ---- Hooks ----
@@ -891,8 +904,31 @@ extern int32_t (*real_VPADRead)(VPADChan, VPADStatus *, uint32_t, VPADReadError 
 
 // Remember that the game has started the controller library (KPADInit goes through this too)
 DECL_FUNCTION(void, KPADInitEx, KPADUnifiedWpadStatus *buffer, uint32_t count) {
+    ++initCalls;
     real_KPADInitEx(buffer, count);
     kpadReady = true;
+}
+
+// A game that doesn't use MotionPlus may keep turning it off, which would end the gyro of the
+// GamePad replacement right after it started. The game doesn't see that controller anyway.
+static bool KeepGyro(KPADChan chan) {
+    return gyroChan >= 0 && chan == gyroChan;
+}
+
+DECL_FUNCTION(void, KPADDisableMpls, KPADChan chan) {
+    if (disableCalls++ == 0) LogGyro("game turns MotionPlus off, channel", chan);
+    if (!KeepGyro(chan)) real_KPADDisableMpls(chan);
+}
+
+DECL_FUNCTION(void, KPADEnableMpls, KPADChan chan, KPADMplsMode mode) {
+    if (enableCalls++ == 0) LogGyro("game sets MotionPlus mode", mode);
+    if (!KeepGyro(chan)) real_KPADEnableMpls(chan, mode);
+}
+
+// Only counted, for the log
+DECL_FUNCTION(void, KPADReset) {
+    if (resetCalls++ == 0) LogGyro("game resets the library", 0);
+    real_KPADReset();
 }
 
 // Games use these to re-center the gyro
@@ -1057,7 +1093,12 @@ static void UpdateSource() {
             WPADExtensionType ext;
             return !IsGamepadChan(chan) && real_WPADProbe((WPADChan) chan, &ext) == 0 && IsSourceExtension(ext);
         };
-        if (sourceChan < 0 || (!fits(sourceChan) && !GyroStarting(sourceChan))) {
+        // "Not ready" just means that the library is busy with it for a moment
+        auto busyNow = [](int chan) {
+            WPADExtensionType ext;
+            return real_WPADProbe((WPADChan) chan, &ext) == WPAD_ERROR_NOT_READY;
+        };
+        if (sourceChan < 0 || (!fits(sourceChan) && !busyNow(sourceChan) && !GyroStarting(sourceChan))) {
             source = {};
             sourceChan = -1;
             gyroLastExt = -1;
@@ -1092,7 +1133,7 @@ static void UpdateSource() {
                     if (ext == WPAD_EXT_MPLUS && !GyroStarting(sourceChan)) {
                         // The Nunchuk did not follow. Its stick matters more than the gyro.
                         LogGyro("gave up on gyro", 0);
-                        KPADDisableMpls((KPADChan) sourceChan);
+                        real_KPADDisableMpls((KPADChan) sourceChan);
                         gyroChan = -1;
                         gyroAttempts = GYRO_MAX_ATTEMPTS;
                         source.hasMotion = false;
@@ -1258,6 +1299,9 @@ WUPS_MUST_REPLACE(WPADGetBatteryLevel, WUPS_LOADER_LIBRARY_PADSCORE, WPADGetBatt
 WUPS_MUST_REPLACE(VPADRead, WUPS_LOADER_LIBRARY_VPAD, VPADRead);
 
 WUPS_MUST_REPLACE(KPADInitEx,              WUPS_LOADER_LIBRARY_PADSCORE, KPADInitEx);
+WUPS_MUST_REPLACE(KPADDisableMpls, WUPS_LOADER_LIBRARY_PADSCORE, KPADDisableMpls);
+WUPS_MUST_REPLACE(KPADEnableMpls, WUPS_LOADER_LIBRARY_PADSCORE, KPADEnableMpls);
+WUPS_MUST_REPLACE(KPADReset, WUPS_LOADER_LIBRARY_PADSCORE, KPADReset);
 WUPS_MUST_REPLACE(VPADSetGyroAngle,        WUPS_LOADER_LIBRARY_VPAD, VPADSetGyroAngle);
 WUPS_MUST_REPLACE(VPADSetGyroDirection,    WUPS_LOADER_LIBRARY_VPAD, VPADSetGyroDirection);
 WUPS_MUST_REPLACE(VPADSetGyroDirectionMag, WUPS_LOADER_LIBRARY_VPAD, VPADSetGyroDirectionMag);
