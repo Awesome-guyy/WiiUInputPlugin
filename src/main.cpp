@@ -23,12 +23,13 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "gcadapter.h"
 #include "layout.h"
 #include "padscore_extra.h"
 
 WUPS_PLUGIN_NAME("WiiUInputPlugin");
 WUPS_PLUGIN_DESCRIPTION("Use a Classic Controller, Nunchuk or the GamePad as another controller. Based on gamepadtopro by capitalistspz");
-WUPS_PLUGIN_VERSION("v1.2.0");
+WUPS_PLUGIN_VERSION("v1.3.0-gctest");
 WUPS_PLUGIN_AUTHOR("awesome, capitalistspz");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -42,10 +43,12 @@ WUPS_USE_STORAGE("WiiUInputPlugin");
 #define GPMODE_CONFIG_ID  "gpmode"
 #define GPSLOT_CONFIG_ID  "gpslot"
 #define PROMODE_CONFIG_ID "promode"
+#define GCTEST_CONFIG_ID  "gctest"
 
 #define PLUGIN_FOLDER "fs:/vol/external01/WiiUInputPlugin"
 #define LAYOUT_FOLDER PLUGIN_FOLDER "/Layouts/"
 #define GYRO_LOG_FILE PLUGIN_FOLDER "/gyro-log.txt"
+#define GC_LOG_FILE   PLUGIN_FOLDER "/gc-adapter-log.txt"
 
 // What a controller acts as. Not every controller offers every mode, see the lists for the config menu.
 enum Mode { MODE_OFF = 0, MODE_SIDEWAYS = 1, MODE_PRO = 2, MODE_CLASSIC = 3, MODE_GAMEPAD = 4 };
@@ -56,6 +59,7 @@ static int  ccMode = MODE_SIDEWAYS;   // Classic Controller
 static int  ncMode = MODE_SIDEWAYS;   // Wii Remote + Nunchuk
 static int  proMode = MODE_OFF;       // Pro Controller
 static int  gpMode = MODE_OFF;        // GamePad
+static bool gcTest = true;            // debug: watch the GameCube adapter and log what it sends
 static int  gpSlot = 1;               // controller slot the GamePad takes over, from 1
 static std::string layoutFile;        // file name inside LAYOUT_FOLDER, empty = built-in
 
@@ -155,6 +159,22 @@ static bool GamepadConverted() {
 }
 
 // Is this the controller slot the GamePad has taken over?
+// Super Smash Bros. reads the GameCube adapter itself (Japan, USA, Europe)
+static bool UsesGcAdapter(uint64_t id) {
+    return id == 0x0005000010110E00 || id == 0x0005000010144F00 || id == 0x0005000010145000;
+}
+
+// Starts or stops watching the GameCube adapter, depending on the settings
+static void UpdateGcTest() {
+    if (!gcTest || !pluginEnabled || !IsGame(titleId)) {
+        GcStop();
+    } else if (UsesGcAdapter(titleId)) {
+        GcNote("not started, this game uses the adapter itself");
+    } else {
+        GcStart();
+    }
+}
+
 static bool IsGamepadChan(int chan) {
     return chan == gpSlot - 1 && GamepadConverted();
 }
@@ -711,6 +731,9 @@ void boolItemChanged(ConfigItemBoolean *item, bool newValue) {
         pluginEnabled = newValue;
         ForgetForcedFormats();
         WUPSStorageAPI::Store(item->identifier, newValue);
+    } else if (std::string_view(GCTEST_CONFIG_ID) == item->identifier) {
+        gcTest = newValue;      // takes effect when the menu closes
+        WUPSStorageAPI::Store(item->identifier, newValue);
     }
 }
 
@@ -765,6 +788,13 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 
     try {
         // At the top, so that it can't be overlooked
+        if (gcTest) {
+            add("Status", [&] { return WUPSConfigItemStub::Create(IsGame(titleId) ? GcStatus() : "GC adapter: start a game first"); });
+            if (IsGame(titleId)) {
+                mkdir(PLUGIN_FOLDER, 0777);
+                GcSaveLog(GC_LOG_FILE, (uint32_t) titleId);
+            }
+        }
         if (proMode == MODE_GAMEPAD || ncMode == MODE_GAMEPAD) {
             add("Status", [&] { return WUPSConfigItemStub::Create(SourceStatus()); });
             SaveGyroLog();
@@ -797,6 +827,9 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         add("Slot", [&] { return WUPSConfigItemIntegerRange::Create(
                 GPSLOT_CONFIG_ID, "GamePad controller slot",
                 1, gpSlot, 1, 7, &slotItemChanged); });
+
+        add("GameCube adapter", [&] { return WUPSConfigItemBoolean::Create(GCTEST_CONFIG_ID, "GameCube adapter test (debug)",
+                                               true, gcTest, &boolItemChanged); });
 
         FindLayouts();
         std::vector<WUPSConfigItemMultipleValues::ValuePair> layoutValues;
@@ -840,6 +873,7 @@ void ConfigMenuClosedCallback() {
     gyroPlugIns = 0;
     resyncMergedHold = true;
     configMenuOpen = false;
+    UpdateGcTest();
 }
 
 INITIALIZE_PLUGIN() {
@@ -851,6 +885,7 @@ INITIALIZE_PLUGIN() {
     WUPSStorageAPI::GetOrStoreDefault(NCMODE_CONFIG_ID, ncMode, (int) MODE_SIDEWAYS);
     WUPSStorageAPI::GetOrStoreDefault(PROMODE_CONFIG_ID, proMode, (int) MODE_OFF);
     WUPSStorageAPI::GetOrStoreDefault(GPMODE_CONFIG_ID, gpMode, (int) MODE_OFF);
+    WUPSStorageAPI::GetOrStoreDefault(GCTEST_CONFIG_ID, gcTest, true);
     WUPSStorageAPI::GetOrStoreDefault(GPSLOT_CONFIG_ID, gpSlot, 1);
     gpSlot = std::clamp(gpSlot, 1, 7);
 
@@ -889,10 +924,13 @@ ON_APPLICATION_START() {
     lastExt = lastFormat = lastMode = lastProbe = lastValid = -1;
     ForgetForcedFormats();
     LoadLayout();
+    GcReset();
+    UpdateGcTest();
 }
 
 // Give the GamePad back while the game shuts down
 ON_APPLICATION_REQUESTS_EXIT() {
+    GcStop();
     titleId = 0;
     gyroChan = -1;      // from now on the game may turn MotionPlus off
 }
