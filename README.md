@@ -50,6 +50,26 @@ Set **GamePad as** in the plugin settings. It is off by default.
 - As a Sideways Remote, tilting the GamePad works like tilting the remote (experimental).
 - Don't use the original gamepadtopro plugin at the same time.
 
+# Using another controller as the GamePad (very experimental)
+Set **Pro Controller as** or **Wii Remote + Nunchuk as** to **GamePad (experimental)**. This is new and only tested in Splatoon so far, where buttons, sticks and gyro work. It may not work at all in other games.
+
+- Keep the real GamePad turned on. It keeps working at the same time, so you can still use its touch screen.
+- Only the first matching controller is used, and it stops controlling anything else in the game.
+- A Wii Remote needs MotionPlus (built into the Wii Remote Plus) for gyro. Without it, only the buttons and stick work.
+- The gyro turns on by itself. Keep the remote still for a few seconds at the start and point it at the TV like normal. If it does not turn on, unplug the Nunchuk in the game and plug it back in.
+- In games that don't use other controllers themselves, it takes about 5 seconds to start working.
+- There is no rumble, and no right stick on the Wii Remote + Nunchuk.
+- The Wii Remote + Nunchuk uses the same buttons as in Pro Controller mode by default. `Layouts/Splatoon.ini` has buttons made for Splatoon.
+
+## Gyro log
+The top line of the plugin settings shows whether a controller is connected and whether its gyro works. If the gyro doesn't work in a game:
+
+1. Play for about 15 seconds with the Wii Remote + Nunchuk connected.
+2. Open the plugin settings while still in the game. This saves `sd:/WiiUInputPlugin/gyro-log.txt` (only if a Wii Remote was used as the GamePad).
+3. Add that file to your bug report. It lists what happened while the gyro was starting and the ID of the game, nothing personal.
+
+The file is replaced each time.
+
 # Custom button layouts
 Layouts are `.ini` text files in `sd:/WiiUInputPlugin/Layouts/`. Copy [`Example.ini`](Layouts/Example.ini), which lists every button, then choose your file under **Button layout** in the plugin settings.
 
@@ -66,9 +86,9 @@ ZR = SHAKE
 - `SHAKE` works in the Sideways Remote modes only. It is experimental and may not work in every game.
 
 # Building
-GitHub builds the plugin on every push. Open the **Actions** tab, pick the newest run and download **WiiUInputPlugin** at the bottom of the page.
+GitHub builds the plugin on every push. Open the **Actions** tab, pick the newest run and download **WiiUInputPlugin** at the bottom of the page. When a new version number reaches `main`, it is also published as a release.
 
-To build it yourself with Docker:
+Building needs wut 1.9.2 or newer. To build it yourself with Docker, which includes everything:
 ```bash
 docker build -t wiiuinputplugin-builder - < Dockerfile
 docker run --rm -v "$PWD:/project" wiiuinputplugin-builder make

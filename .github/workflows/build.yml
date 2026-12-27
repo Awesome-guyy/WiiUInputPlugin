@@ -27,3 +27,37 @@ jobs:
             LICENSE
             licenses/
           if-no-files-found: error
+
+  # Every time a new version reaches main, publish it as a release.
+  # The version comes from WUPS_PLUGIN_VERSION in src/main.cpp.
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: WiiUInputPlugin
+          path: package
+
+      - name: Create the release
+        run: |
+          version=$(sed -n 's/^WUPS_PLUGIN_VERSION("v\(.*\)");.*/\1/p' src/main.cpp)
+          if [ -z "$version" ]; then
+            echo "No version found in src/main.cpp"
+            exit 1
+          fi
+          if [ -n "$(git ls-remote --tags origin "refs/tags/$version")" ]; then
+            echo "$version is already released, nothing to do"
+            exit 0
+          fi
+          zip="WiiUInputPlugin.$version.zip"
+          (cd package && zip -r "../$zip" .)
+          gh release create "$version" "$zip" --target "$GITHUB_SHA" --title "$version" --generate-notes --latest
