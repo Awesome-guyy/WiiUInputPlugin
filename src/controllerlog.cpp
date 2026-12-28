@@ -94,13 +94,6 @@ DECL_FUNCTION(void, KPADShutdown) {
     real_KPADShutdown();
 }
 
-DECL_FUNCTION(void, WPADDisconnect, WPADChan chan) {
-    WPADExtensionType extension = WPAD_EXT_DEV_NOT_FOUND;
-    const int result = real_WPADProbe(chan, &extension);
-    CtlCall("WPADDisconnect: channel, probe result, extension", chan, result, result == 0 ? (int) extension : CTL_NONE, CALLER);
-    real_WPADDisconnect(chan);
-}
-
 DECL_FUNCTION(void, WPADEnableURCC, BOOL enable) {
     CtlCall("WPADEnableURCC (Pro Controllers): on", enable, CTL_NONE, CTL_NONE, CALLER);
     real_WPADEnableURCC(enable);
@@ -130,7 +123,6 @@ DECL_FUNCTION(int32_t, KPADSetMaxControllers, uint32_t count) {
 WUPS_MUST_REPLACE(WPADInit,                WUPS_LOADER_LIBRARY_PADSCORE, WPADInit);
 WUPS_MUST_REPLACE(WPADShutdown,            WUPS_LOADER_LIBRARY_PADSCORE, WPADShutdown);
 WUPS_MUST_REPLACE(KPADShutdown,            WUPS_LOADER_LIBRARY_PADSCORE, KPADShutdown);
-WUPS_MUST_REPLACE(WPADDisconnect,          WUPS_LOADER_LIBRARY_PADSCORE, WPADDisconnect);
 WUPS_MUST_REPLACE(WPADEnableURCC,          WUPS_LOADER_LIBRARY_PADSCORE, WPADEnableURCC);
 WUPS_MUST_REPLACE(WPADSetAcceptConnection, WUPS_LOADER_LIBRARY_PADSCORE, WPADSetAcceptConnection);
 WUPS_MUST_REPLACE(WPADDisableBluetooth,    WUPS_LOADER_LIBRARY_PADSCORE, WPADDisableBluetooth);

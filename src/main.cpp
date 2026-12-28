@@ -7,6 +7,7 @@
 #include <padscore/wpad.h>
 #include <padscore/kpad.h>
 #include <vpad/input.h>
+#include <coreinit/dynload.h>
 #include <coreinit/time.h>
 #include <coreinit/title.h>
 #include <dirent.h>
@@ -26,6 +27,7 @@
 #include "controllerlog.h"
 #include "gcadapter.h"
 #include "layout.h"
+#include "library.h"
 #include "padscore_extra.h"
 
 WUPS_PLUGIN_NAME("WiiUInputPlugin");
@@ -954,7 +956,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
             mkdir(PLUGIN_FOLDER, 0777);
             CtlSave(CTL_LOG_FILE, "plugin on: " + std::to_string(pluginEnabled) + ", modes: classic " + std::to_string(ccMode)
                     + ", nunchuk " + std::to_string(ncMode) + ", pro " + std::to_string(proMode) + ", gamepad " + std::to_string(gpMode)
-                    + ", gamecube " + std::to_string(gcMode));
+                    + ", gamecube " + std::to_string(gcMode) + "\ncontroller library: " + LibraryRange());
         }
         if (gcMode != MODE_OFF) {
             if (!IsGame(titleId)) {
@@ -1085,6 +1087,7 @@ ON_APPLICATION_START() {
     titleId = OSGetTitleID();
     CtlReset(IsGame(titleId) ? titleId : 0);
     remotesOff = remotesKeptOn = false;
+    LibraryForget();
 
     source = {};
     sourceChan = -1;
@@ -1121,10 +1124,21 @@ ON_APPLICATION_REQUESTS_EXIT() {
 // The original function, needed by hooks that come before the VPADRead hook
 extern int32_t (*real_VPADRead)(VPADChan, VPADStatus *, uint32_t, VPADReadError *) __attribute__((section(".data")));
 
+static void FindLibrary() {
+    OSDynLoad_Module module;
+    if (OSDynLoad_Acquire("padscore.rpl", &module) != OS_DYNLOAD_OK) return;
+    void *address = nullptr;
+    if (OSDynLoad_FindExport(module, OS_DYNLOAD_EXPORT_FUNC, "KPADReadEx", &address) == OS_DYNLOAD_OK && address) {
+        LibraryFind((uint32_t) (uintptr_t) address);
+    }
+    OSDynLoad_Release(module);
+}
+
 // Remember that the game has started the controller library (KPADInit goes through this too)
 DECL_FUNCTION(void, KPADInitEx, KPADUnifiedWpadStatus *buffer, uint32_t count) {
     ++initCalls;
     CtlCall("KPADInitEx: count", (int) count, CTL_NONE, CTL_NONE, __builtin_return_address(0));
+    FindLibrary();
     real_KPADInitEx(buffer, count);
     CtlLibraryStarted();
     kpadReady = true;
@@ -1135,6 +1149,17 @@ DECL_FUNCTION(void, WPADEnableWiiRemote, BOOL enable) {
     remotesKeptOn = remotesOff && NeedsRemotes();
     CtlCall("WPADEnableWiiRemote: on, kept on by the plugin", enable, remotesKeptOn, CTL_NONE, __builtin_return_address(0));
     real_WPADEnableWiiRemote(enable || remotesKeptOn);
+}
+
+// The same games also disconnect a remote whenever it has no Nunchuk or Classic Controller plugged in
+DECL_FUNCTION(void, WPADDisconnect, WPADChan chan) {
+    WPADExtensionType ext = WPAD_EXT_DEV_NOT_FOUND;
+    const int result = real_WPADProbe(chan, &ext);
+    const bool isPro = result == 0 && ext == WPAD_EXT_PRO_CONTROLLER;
+    const bool ignore = remotesKeptOn && result != WPAD_ERROR_NO_CONTROLLER && !isPro;
+    CtlCall(ignore ? "WPADDisconnect (ignored): channel, probe result, extension" : "WPADDisconnect: channel, probe result, extension",
+            chan, result, result == 0 ? (int) ext : CTL_NONE, __builtin_return_address(0));
+    if (!ignore) real_WPADDisconnect(chan);
 }
 
 // A game that doesn't use MotionPlus may keep turning it off, which would end the gyro of the
@@ -1194,7 +1219,7 @@ DECL_FUNCTION(WPADError, WPADProbe, WPADChan chan, WPADExtensionType *outExtensi
 
     WPADError res = real_WPADProbe(chan, outExtensionType);
     WPADDataFormat unused;
-    if (res == 0 && outExtensionType && ProSubstitute(*outExtensionType, unused)) {
+    if (res == 0 && outExtensionType && !LibraryContains(__builtin_return_address(0)) && ProSubstitute(*outExtensionType, unused)) {
         *outExtensionType = WPAD_EXT_PRO_CONTROLLER;
     }
     CtlCall("WPADProbe: channel, result, extension shown", chan, res,
@@ -1214,18 +1239,18 @@ DECL_FUNCTION(WPADError, WPADSetDataFormat, WPADChan chan, WPADDataFormat fmt) {
         return (WPADError) 0;
     }
 
-    if (chan >= 0 && chan <= 6) {
+    // The library picks the right format for the real controller by itself
+    if (chan >= 0 && chan <= 6 && !LibraryContains(__builtin_return_address(0))) {
         if (fmt == WPAD_FMT_PRO_CONTROLLER) {
             WPADExtensionType ext;
             WPADDataFormat realFmt;
             if (real_WPADProbe(chan, &ext) == 0 && ProSubstitute(ext, realFmt)) {
                 gameFormat[chan] = fmt;
                 formatForced[chan] = true;
-                // The formats with motion data and pointer follow directly after the basic one, and are just as good.
-                // Changing the format makes the controller busy, and while it is busy the library asks for the
-                // real format again. Switching back here would repeat that forever.
+                // Keep a format that already fits: the ones with motion data and pointer follow directly after
+                // the basic one. Otherwise the game and the library would keep changing it back and forth.
                 const WPADDataFormat current = real_WPADGetDataFormat(chan);
-                if (current >= realFmt && current <= realFmt + 2) return (WPADError) 0;
+                if (LibraryFound() && current >= realFmt && current <= realFmt + 2) return (WPADError) 0;
                 return real_WPADSetDataFormat(chan, realFmt);
             }
         }
@@ -1237,7 +1262,7 @@ DECL_FUNCTION(WPADError, WPADSetDataFormat, WPADChan chan, WPADDataFormat fmt) {
 DECL_FUNCTION(WPADDataFormat, WPADGetDataFormat, WPADChan chan) {
     if (IsGamepadChan(chan)) return GamepadFormat();
     if (IsGcChan(chan)) return FormatOf(gcMode, gcFormat[chan]);
-    if (ShouldConvert() && chan >= 0 && chan <= 6 && formatForced[chan]) {
+    if (ShouldConvert() && chan >= 0 && chan <= 6 && formatForced[chan] && !LibraryContains(__builtin_return_address(0))) {
         return gameFormat[chan];
     }
     return real_WPADGetDataFormat(chan);
@@ -1565,6 +1590,7 @@ WUPS_MUST_REPLACE(VPADRead, WUPS_LOADER_LIBRARY_VPAD, VPADRead);
 
 WUPS_MUST_REPLACE(KPADInitEx,              WUPS_LOADER_LIBRARY_PADSCORE, KPADInitEx);
 WUPS_MUST_REPLACE(WPADEnableWiiRemote, WUPS_LOADER_LIBRARY_PADSCORE, WPADEnableWiiRemote);
+WUPS_MUST_REPLACE(WPADDisconnect, WUPS_LOADER_LIBRARY_PADSCORE, WPADDisconnect);
 WUPS_MUST_REPLACE(KPADDisableMpls, WUPS_LOADER_LIBRARY_PADSCORE, KPADDisableMpls);
 WUPS_MUST_REPLACE(KPADEnableMpls, WUPS_LOADER_LIBRARY_PADSCORE, KPADEnableMpls);
 WUPS_MUST_REPLACE(KPADReset, WUPS_LOADER_LIBRARY_PADSCORE, KPADReset);
