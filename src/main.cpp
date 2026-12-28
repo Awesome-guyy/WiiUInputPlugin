@@ -30,7 +30,7 @@
 
 WUPS_PLUGIN_NAME("WiiUInputPlugin");
 WUPS_PLUGIN_DESCRIPTION("Use a Classic, Nunchuk, GamePad or GameCube controller as another controller. Based on gamepadtopro by capitalistspz");
-WUPS_PLUGIN_VERSION("v1.5.0-debug");
+WUPS_PLUGIN_VERSION("v1.5.0");
 WUPS_PLUGIN_AUTHOR("awesome, capitalistspz");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -45,7 +45,6 @@ WUPS_USE_STORAGE("WiiUInputPlugin");
 #define GPSLOT_CONFIG_ID  "gpslot"
 #define PROMODE_CONFIG_ID "promode"
 #define GCMODE_CONFIG_ID  "gcmode"
-#define BLOCK_CONFIG_ID   "blockdisconnect"
 
 #define PLUGIN_FOLDER "fs:/vol/external01/WiiUInputPlugin"
 #define LAYOUT_FOLDER PLUGIN_FOLDER "/Layouts/"
@@ -62,7 +61,6 @@ static int  ccMode = MODE_SIDEWAYS;   // Classic Controller
 static int  ncMode = MODE_SIDEWAYS;   // Wii Remote + Nunchuk
 static int  proMode = MODE_OFF;       // Pro Controller
 static int  gpMode = MODE_OFF;        // GamePad
-static bool blockDisconnects = false; // debug: ignore the game's attempts to disconnect Wii Remotes
 static int  gcMode = MODE_OFF;        // GameCube controllers on the USB adapter
 static int  gpSlot = 1;               // controller slot the GamePad takes over, from 1
 static std::string layoutFile;        // file name inside LAYOUT_FOLDER, empty = built-in
@@ -198,6 +196,8 @@ static bool IsGamepadChan(int chan) {
 // The original function, needed before the hook further down
 extern WPADError (*real_WPADProbe)(WPADChan, WPADExtensionType *) __attribute__((section(".data")));
 
+extern WPADDataFormat (*real_WPADGetDataFormat)(WPADChan) __attribute__((section(".data")));
+
 static bool HasRealController(int chan) {
     WPADExtensionType ext;
     return real_WPADProbe((WPADChan) chan, &ext) != WPAD_ERROR_NO_CONTROLLER;
@@ -209,6 +209,24 @@ static bool IsGcChan(int chan) {
     if (gcMode == MODE_PRO && !WPADIsEnabledURC()) return false;
     GcInput unused;
     return GcRead(chan, unused) && !IsGamepadChan(chan) && !HasRealController(chan);
+}
+
+// Games without Wii Remote support (like The Wind Waker HD) can switch remotes off, and then the console
+// disconnects them. That must not happen while remotes act as a controller such a game does support.
+static bool remotesOff = false;         // did the game switch them off?
+static bool remotesKeptOn = false;      // did the plugin ignore that?
+
+extern void (*real_WPADEnableWiiRemote)(BOOL) __attribute__((section(".data")));
+
+static bool NeedsRemotes() {
+    return pluginEnabled && IsGame(titleId) && (ccMode == MODE_PRO || ncMode == MODE_PRO || ncMode == MODE_GAMEPAD);
+}
+
+// Applies changed settings while a game is running
+static void UpdateRemotes() {
+    if (!remotesOff || NeedsRemotes() == remotesKeptOn) return;
+    remotesKeptOn = !remotesKeptOn;
+    real_WPADEnableWiiRemote(remotesKeptOn);
 }
 
 // Games that turn on MotionPlus see these extensions under a different type
@@ -874,12 +892,6 @@ void boolItemChanged(ConfigItemBoolean *item, bool newValue) {
     }
 }
 
-void blockItemChanged(ConfigItemBoolean *item, bool newValue) {
-    blockDisconnects = newValue;
-    CtlBlockDisconnects(newValue);
-    WUPSStorageAPI::Store(item->identifier, newValue);
-}
-
 void layoutItemChanged(ConfigItemMultipleValues *item, uint32_t newValue) {
     if (newValue >= layoutChoices.size()) return;
     layoutFile = layoutChoices[newValue];   // loaded when the menu closes
@@ -938,15 +950,12 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 
     try {
         // At the top, so that it can't be overlooked
-        add("Status", [&] { return WUPSConfigItemStub::Create(CtlStatus()); });
         if (IsGame(titleId)) {
             mkdir(PLUGIN_FOLDER, 0777);
             CtlSave(CTL_LOG_FILE, "plugin on: " + std::to_string(pluginEnabled) + ", modes: classic " + std::to_string(ccMode)
                     + ", nunchuk " + std::to_string(ncMode) + ", pro " + std::to_string(proMode) + ", gamepad " + std::to_string(gpMode)
                     + ", gamecube " + std::to_string(gcMode));
         }
-        add("Block disconnects", [&] { return WUPSConfigItemBoolean::Create(BLOCK_CONFIG_ID, "Block remote disconnects (test)",
-                                               false, blockDisconnects, &blockItemChanged); });
         if (gcMode != MODE_OFF) {
             if (!IsGame(titleId)) {
                 add("Status", [&] { return WUPSConfigItemStub::Create("GC adapter: start a game first"); });
@@ -1038,6 +1047,7 @@ void ConfigMenuClosedCallback() {
     resyncMergedHold = true;
     configMenuOpen = false;
     UpdateGcAdapter();
+    UpdateRemotes();
 }
 
 INITIALIZE_PLUGIN() {
@@ -1050,8 +1060,6 @@ INITIALIZE_PLUGIN() {
     WUPSStorageAPI::GetOrStoreDefault(PROMODE_CONFIG_ID, proMode, (int) MODE_OFF);
     WUPSStorageAPI::GetOrStoreDefault(GPMODE_CONFIG_ID, gpMode, (int) MODE_OFF);
     WUPSStorageAPI::GetOrStoreDefault(GCMODE_CONFIG_ID, gcMode, (int) MODE_OFF);
-    WUPSStorageAPI::GetOrStoreDefault(BLOCK_CONFIG_ID, blockDisconnects, false);
-    CtlBlockDisconnects(blockDisconnects);
     WUPSStorageAPI::GetOrStoreDefault(GPSLOT_CONFIG_ID, gpSlot, 1);
     gpSlot = std::clamp(gpSlot, 1, 7);
 
@@ -1076,6 +1084,7 @@ ON_APPLICATION_START() {
     memset(&lastGamepad, 0, sizeof(lastGamepad));
     titleId = OSGetTitleID();
     CtlReset(IsGame(titleId) ? titleId : 0);
+    remotesOff = remotesKeptOn = false;
 
     source = {};
     sourceChan = -1;
@@ -1119,6 +1128,13 @@ DECL_FUNCTION(void, KPADInitEx, KPADUnifiedWpadStatus *buffer, uint32_t count) {
     real_KPADInitEx(buffer, count);
     CtlLibraryStarted();
     kpadReady = true;
+}
+
+DECL_FUNCTION(void, WPADEnableWiiRemote, BOOL enable) {
+    remotesOff = !enable;
+    remotesKeptOn = remotesOff && NeedsRemotes();
+    CtlCall("WPADEnableWiiRemote: on, kept on by the plugin", enable, remotesKeptOn, CTL_NONE, __builtin_return_address(0));
+    real_WPADEnableWiiRemote(enable || remotesKeptOn);
 }
 
 // A game that doesn't use MotionPlus may keep turning it off, which would end the gyro of the
@@ -1205,6 +1221,11 @@ DECL_FUNCTION(WPADError, WPADSetDataFormat, WPADChan chan, WPADDataFormat fmt) {
             if (real_WPADProbe(chan, &ext) == 0 && ProSubstitute(ext, realFmt)) {
                 gameFormat[chan] = fmt;
                 formatForced[chan] = true;
+                // The formats with motion data and pointer follow directly after the basic one, and are just as good.
+                // Changing the format makes the controller busy, and while it is busy the library asks for the
+                // real format again. Switching back here would repeat that forever.
+                const WPADDataFormat current = real_WPADGetDataFormat(chan);
+                if (current >= realFmt && current <= realFmt + 2) return (WPADError) 0;
                 return real_WPADSetDataFormat(chan, realFmt);
             }
         }
@@ -1543,6 +1564,7 @@ WUPS_MUST_REPLACE(WPADGetBatteryLevel, WUPS_LOADER_LIBRARY_PADSCORE, WPADGetBatt
 WUPS_MUST_REPLACE(VPADRead, WUPS_LOADER_LIBRARY_VPAD, VPADRead);
 
 WUPS_MUST_REPLACE(KPADInitEx,              WUPS_LOADER_LIBRARY_PADSCORE, KPADInitEx);
+WUPS_MUST_REPLACE(WPADEnableWiiRemote, WUPS_LOADER_LIBRARY_PADSCORE, WPADEnableWiiRemote);
 WUPS_MUST_REPLACE(KPADDisableMpls, WUPS_LOADER_LIBRARY_PADSCORE, KPADDisableMpls);
 WUPS_MUST_REPLACE(KPADEnableMpls, WUPS_LOADER_LIBRARY_PADSCORE, KPADEnableMpls);
 WUPS_MUST_REPLACE(KPADReset, WUPS_LOADER_LIBRARY_PADSCORE, KPADReset);

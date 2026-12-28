@@ -54,6 +54,8 @@ Open the Aroma plugin settings (L + D-pad Down + Minus on the GamePad) to choose
 
 Plus, Minus and HOME stay the same on the other controllers.
 
+Pro Controller mode also works in games that normally disconnect Wii Remotes, like The Wind Waker HD. If a controller doesn't work in a game, open the plugin settings while still in the game and add `sd:/WiiUInputPlugin/controller-log.txt` to your bug report.
+
 # Using the GamePad as another controller
 Set **GamePad as** in the plugin settings. It is off by default.
 

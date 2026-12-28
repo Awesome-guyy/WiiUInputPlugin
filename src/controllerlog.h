@@ -1,5 +1,5 @@
 #pragma once
-// Debug: records what a game does with the controller library, to find out why some games
+// Records what a game does with the controller library, to find out why some games
 // disconnect Wii Remotes. Written to the SD card when the plugin settings are opened.
 #include <cstdint>
 #include <string>
@@ -17,8 +17,4 @@ void CtlLibraryStarted();           // WPAD is ready to use
 // Notes when a controller connects or disconnects. Call it about once per frame.
 void CtlWatch();
 
-// Test: ignore the game's attempts to disconnect or turn off Wii Remotes
-void CtlBlockDisconnects(bool block);
-
-std::string CtlStatus();            // one line for the config menu
 bool CtlSave(const char *path, const std::string &settings);

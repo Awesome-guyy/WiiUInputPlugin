@@ -36,8 +36,6 @@ static std::atomic<uint32_t> missed;
 static uint64_t currentTitle;           // 0 = no game is running
 static OSTime startTime;
 static bool libraryStarted;
-static std::atomic<bool> blockDisconnects;
-static std::atomic<uint32_t> blocked, disconnectCalls, remotesOffCalls;
 
 constexpr int CHANNELS = 7;
 static int lastResult[CHANNELS], lastExtension[CHANNELS];
@@ -46,7 +44,7 @@ void CtlReset(uint64_t titleId) {
     currentTitle = titleId;
     if (titleId == 0) return;           // keep the log, the game is only closing
     callCount = changeCount = 0;
-    missed = blocked = disconnectCalls = remotesOffCalls = 0;
+    missed = 0;
     libraryStarted = false;
     startTime = OSGetSystemTime();
     for (int i = 0; i < CHANNELS; ++i) lastResult[i] = lastExtension[i] = CTL_NONE;
@@ -99,25 +97,8 @@ DECL_FUNCTION(void, KPADShutdown) {
 DECL_FUNCTION(void, WPADDisconnect, WPADChan chan) {
     WPADExtensionType extension = WPAD_EXT_DEV_NOT_FOUND;
     const int result = real_WPADProbe(chan, &extension);
-    ++disconnectCalls;
     CtlCall("WPADDisconnect: channel, probe result, extension", chan, result, result == 0 ? (int) extension : CTL_NONE, CALLER);
-    if (blockDisconnects && currentTitle != 0) {
-        ++blocked;
-        return;
-    }
     real_WPADDisconnect(chan);
-}
-
-DECL_FUNCTION(void, WPADEnableWiiRemote, BOOL enable) {
-    CtlCall("WPADEnableWiiRemote: on", enable, CTL_NONE, CTL_NONE, CALLER);
-    if (!enable) {
-        ++remotesOffCalls;
-        if (blockDisconnects && currentTitle != 0) {
-            ++blocked;
-            return;
-        }
-    }
-    real_WPADEnableWiiRemote(enable);
 }
 
 DECL_FUNCTION(void, WPADEnableURCC, BOOL enable) {
@@ -150,7 +131,6 @@ WUPS_MUST_REPLACE(WPADInit,                WUPS_LOADER_LIBRARY_PADSCORE, WPADIni
 WUPS_MUST_REPLACE(WPADShutdown,            WUPS_LOADER_LIBRARY_PADSCORE, WPADShutdown);
 WUPS_MUST_REPLACE(KPADShutdown,            WUPS_LOADER_LIBRARY_PADSCORE, KPADShutdown);
 WUPS_MUST_REPLACE(WPADDisconnect,          WUPS_LOADER_LIBRARY_PADSCORE, WPADDisconnect);
-WUPS_MUST_REPLACE(WPADEnableWiiRemote,     WUPS_LOADER_LIBRARY_PADSCORE, WPADEnableWiiRemote);
 WUPS_MUST_REPLACE(WPADEnableURCC,          WUPS_LOADER_LIBRARY_PADSCORE, WPADEnableURCC);
 WUPS_MUST_REPLACE(WPADSetAcceptConnection, WUPS_LOADER_LIBRARY_PADSCORE, WPADSetAcceptConnection);
 WUPS_MUST_REPLACE(WPADDisableBluetooth,    WUPS_LOADER_LIBRARY_PADSCORE, WPADDisableBluetooth);
@@ -180,18 +160,6 @@ void CtlWatch() {
     watching.clear();
 }
 
-void CtlBlockDisconnects(bool block) {
-    blockDisconnects = block;
-}
-
-std::string CtlStatus() {
-    if (currentTitle == 0) return "Controller log: start a game first";
-    std::string text = "Disconnects by the game: " + std::to_string(disconnectCalls)
-                     + ", remotes off: " + std::to_string(remotesOffCalls);
-    if (blockDisconnects) text += ", blocked: " + std::to_string(blocked);
-    return text;
-}
-
 static void PrintTime(FILE *file, OSTime time) {
     const int ms = (int) OSTicksToMilliseconds(time - startTime);
     fprintf(file, "%d.%03d s", ms / 1000, ms % 1000);
@@ -201,9 +169,8 @@ bool CtlSave(const char *path, const std::string &settings) {
     FILE *file = fopen(path, "w");
     if (!file) return false;
 
-    fprintf(file, "Controller log, game %08X\n%s\n", (unsigned) currentTitle, CtlStatus().c_str());
+    fprintf(file, "Controller log, game %08X\n", (unsigned) currentTitle);
     fprintf(file, "%s\n", settings.c_str());
-    fprintf(file, "disconnects are %s\n", blockDisconnects ? "BLOCKED (test)" : "allowed");
     if (libraryStarted) fprintf(file, "Pro Controllers allowed: %d\n", (int) WPADIsEnabledURC());
 
     fprintf(file, "\nControllers (as the hardware reports them)\n");
