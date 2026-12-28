@@ -23,13 +23,14 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "controllerlog.h"
 #include "gcadapter.h"
 #include "layout.h"
 #include "padscore_extra.h"
 
 WUPS_PLUGIN_NAME("WiiUInputPlugin");
 WUPS_PLUGIN_DESCRIPTION("Use a Classic, Nunchuk, GamePad or GameCube controller as another controller. Based on gamepadtopro by capitalistspz");
-WUPS_PLUGIN_VERSION("v1.4.0");
+WUPS_PLUGIN_VERSION("v1.5.0-debug");
 WUPS_PLUGIN_AUTHOR("awesome, capitalistspz");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -44,10 +45,12 @@ WUPS_USE_STORAGE("WiiUInputPlugin");
 #define GPSLOT_CONFIG_ID  "gpslot"
 #define PROMODE_CONFIG_ID "promode"
 #define GCMODE_CONFIG_ID  "gcmode"
+#define BLOCK_CONFIG_ID   "blockdisconnect"
 
 #define PLUGIN_FOLDER "fs:/vol/external01/WiiUInputPlugin"
 #define LAYOUT_FOLDER PLUGIN_FOLDER "/Layouts/"
 #define GYRO_LOG_FILE PLUGIN_FOLDER "/gyro-log.txt"
+#define CTL_LOG_FILE  PLUGIN_FOLDER "/controller-log.txt"
 #define GC_LOG_FILE   PLUGIN_FOLDER "/gc-adapter-log.txt"
 
 // What a controller acts as. Not every controller offers every mode, see the lists for the config menu.
@@ -59,6 +62,7 @@ static int  ccMode = MODE_SIDEWAYS;   // Classic Controller
 static int  ncMode = MODE_SIDEWAYS;   // Wii Remote + Nunchuk
 static int  proMode = MODE_OFF;       // Pro Controller
 static int  gpMode = MODE_OFF;        // GamePad
+static bool blockDisconnects = false; // debug: ignore the game's attempts to disconnect Wii Remotes
 static int  gcMode = MODE_OFF;        // GameCube controllers on the USB adapter
 static int  gpSlot = 1;               // controller slot the GamePad takes over, from 1
 static std::string layoutFile;        // file name inside LAYOUT_FOLDER, empty = built-in
@@ -870,6 +874,12 @@ void boolItemChanged(ConfigItemBoolean *item, bool newValue) {
     }
 }
 
+void blockItemChanged(ConfigItemBoolean *item, bool newValue) {
+    blockDisconnects = newValue;
+    CtlBlockDisconnects(newValue);
+    WUPSStorageAPI::Store(item->identifier, newValue);
+}
+
 void layoutItemChanged(ConfigItemMultipleValues *item, uint32_t newValue) {
     if (newValue >= layoutChoices.size()) return;
     layoutFile = layoutChoices[newValue];   // loaded when the menu closes
@@ -928,6 +938,15 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 
     try {
         // At the top, so that it can't be overlooked
+        add("Status", [&] { return WUPSConfigItemStub::Create(CtlStatus()); });
+        if (IsGame(titleId)) {
+            mkdir(PLUGIN_FOLDER, 0777);
+            CtlSave(CTL_LOG_FILE, "plugin on: " + std::to_string(pluginEnabled) + ", modes: classic " + std::to_string(ccMode)
+                    + ", nunchuk " + std::to_string(ncMode) + ", pro " + std::to_string(proMode) + ", gamepad " + std::to_string(gpMode)
+                    + ", gamecube " + std::to_string(gcMode));
+        }
+        add("Block disconnects", [&] { return WUPSConfigItemBoolean::Create(BLOCK_CONFIG_ID, "Block remote disconnects (test)",
+                                               false, blockDisconnects, &blockItemChanged); });
         if (gcMode != MODE_OFF) {
             if (!IsGame(titleId)) {
                 add("Status", [&] { return WUPSConfigItemStub::Create("GC adapter: start a game first"); });
@@ -1031,6 +1050,8 @@ INITIALIZE_PLUGIN() {
     WUPSStorageAPI::GetOrStoreDefault(PROMODE_CONFIG_ID, proMode, (int) MODE_OFF);
     WUPSStorageAPI::GetOrStoreDefault(GPMODE_CONFIG_ID, gpMode, (int) MODE_OFF);
     WUPSStorageAPI::GetOrStoreDefault(GCMODE_CONFIG_ID, gcMode, (int) MODE_OFF);
+    WUPSStorageAPI::GetOrStoreDefault(BLOCK_CONFIG_ID, blockDisconnects, false);
+    CtlBlockDisconnects(blockDisconnects);
     WUPSStorageAPI::GetOrStoreDefault(GPSLOT_CONFIG_ID, gpSlot, 1);
     gpSlot = std::clamp(gpSlot, 1, 7);
 
@@ -1054,6 +1075,7 @@ ON_APPLICATION_START() {
     prevGamepadHold = 0;
     memset(&lastGamepad, 0, sizeof(lastGamepad));
     titleId = OSGetTitleID();
+    CtlReset(IsGame(titleId) ? titleId : 0);
 
     source = {};
     sourceChan = -1;
@@ -1080,6 +1102,7 @@ ON_APPLICATION_START() {
 // Give the GamePad back while the game shuts down
 ON_APPLICATION_REQUESTS_EXIT() {
     GcStop();
+    CtlReset(0);
     titleId = 0;
     gyroChan = -1;      // from now on the game may turn MotionPlus off
 }
@@ -1092,7 +1115,9 @@ extern int32_t (*real_VPADRead)(VPADChan, VPADStatus *, uint32_t, VPADReadError 
 // Remember that the game has started the controller library (KPADInit goes through this too)
 DECL_FUNCTION(void, KPADInitEx, KPADUnifiedWpadStatus *buffer, uint32_t count) {
     ++initCalls;
+    CtlCall("KPADInitEx: count", (int) count, CTL_NONE, CTL_NONE, __builtin_return_address(0));
     real_KPADInitEx(buffer, count);
+    CtlLibraryStarted();
     kpadReady = true;
 }
 
@@ -1156,11 +1181,14 @@ DECL_FUNCTION(WPADError, WPADProbe, WPADChan chan, WPADExtensionType *outExtensi
     if (res == 0 && outExtensionType && ProSubstitute(*outExtensionType, unused)) {
         *outExtensionType = WPAD_EXT_PRO_CONTROLLER;
     }
+    CtlCall("WPADProbe: channel, result, extension shown", chan, res,
+            res == 0 && outExtensionType ? (int) *outExtensionType : CTL_NONE, __builtin_return_address(0));
     return res;
 }
 
 // Pro mode: the game asks for Pro format, but the hardware must keep sending the real format
 DECL_FUNCTION(WPADError, WPADSetDataFormat, WPADChan chan, WPADDataFormat fmt) {
+    CtlCall("WPADSetDataFormat: channel, format", chan, fmt, CTL_NONE, __builtin_return_address(0));
     if (IsGamepadChan(chan)) {
         gamepadFormat = fmt;
         return (WPADError) 0;
@@ -1240,7 +1268,10 @@ DECL_FUNCTION(int32_t, KPADReadEx, KPADChan chan, KPADStatus *data, uint32_t siz
         return 0;
     }
 
+    KPADError ownError = KPAD_ERROR_OK;
+    if (!err) err = &ownError;
     int32_t n = real_KPADReadEx(chan, data, size, err);
+    CtlCall("KPADRead: channel, error, real extension", chan, *err, n > 0 && data ? (int) data[0].extensionType : CTL_NONE);
     if (n <= 0 || chan < 0 || chan > 6) return n;
 
     // Buttons are tracked even while real input is passed through, so that a button
@@ -1413,6 +1444,7 @@ static void WriteIdleGamepad(VPADStatus &v) {
 
 // While the GamePad acts as another controller, the game must not see it as a GamePad too
 DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t count, VPADReadError *outError) {
+    if (chan == VPAD_CHAN_0) CtlWatch();
     if (chan == VPAD_CHAN_0 && buffers && count > 0 && SourceWanted()) {
         UpdateSource();
         if (sourceChan >= 0) {
@@ -1455,6 +1487,7 @@ DECL_FUNCTION(void, WPADRead, WPADChan chan, void *buffer) {
         return;
     }
     if (!IsGamepadChan(chan) || !buffer) {
+        CtlCall("WPADRead: channel", chan, CTL_NONE, CTL_NONE, __builtin_return_address(0));
         real_WPADRead(chan, buffer);
         return;
     }
