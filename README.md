@@ -1,7 +1,7 @@
 # WiiU Input Plugin
 ![Project Logo](WiiUInputPluginLogo.png)
 
-This plugin allows you to use certain controllers (like a Classic Controller) as another one, like a Sideways Wii Remote. Other controller support is planned for the future.
+This plugin allows you to use certain controllers (like a Classic Controller or a GameCube controller) as another one, like a Sideways Wii Remote. Other controller support is planned for the future.
 
 It is still being worked on and may have bugs.
 
@@ -39,7 +39,20 @@ Open the Aroma plugin settings (L + D-pad Down + Minus on the GamePad) to choose
 | L / R / ZL / ZR | - | L / R / ZL / ZR | L / R / ZL / ZR |
 | Stick clicks | - | Stick clicks | - |
 
-Plus, Minus and HOME stay the same everywhere.
+| GameCube controller | Sideways Remote | Pro Controller |
+|---|---|---|
+| D-pad | D-pad | D-pad |
+| Left stick | D-pad | Left stick |
+| C-stick | - | Right stick |
+| A / B | 2 / 1 | A / B |
+| X / Y | A / B | X / Y |
+| L | - | ZL |
+| R | Shake | ZR |
+| Z | - | R |
+| Start | Plus | Plus |
+| Z + Start | Minus | Minus |
+
+Plus, Minus and HOME stay the same on the other controllers.
 
 # Using the GamePad as another controller
 Set **GamePad as** in the plugin settings. It is off by default.
@@ -49,6 +62,17 @@ Set **GamePad as** in the plugin settings. It is off by default.
 - It only works in games, not in the Wii U Menu. Pro Controller mode only works in games that support the Pro Controller.
 - As a Sideways Remote, tilting the GamePad works like tilting the remote (experimental).
 - Don't use the original gamepadtopro plugin at the same time.
+
+# Using GameCube controllers (experimental)
+You need a GameCube controller adapter for the Wii U. If it has a switch, set it to Wii U mode. Set **GameCube controllers as** in the plugin settings, it is off by default.
+
+- **The port is the controller number**: port 1 is Player 1's controller and so on. Use a port whose number no other controller has. If a slot is taken, the other controller keeps it.
+- Only the adapter's black USB plug is needed. There is no rumble yet.
+- There is no HOME button yet. Use the one on the GamePad.
+- Don't touch the sticks while plugging in the controller, that position becomes the middle.
+- It only works in games, not in the Wii U Menu. Pro Controller mode only works in games that support the Pro Controller.
+- In Super Smash Bros. the plugin leaves the adapter alone, as the game supports it by itself.
+- If it doesn't work in a game, press a few buttons, open the plugin settings while still in the game and add `sd:/WiiUInputPlugin/gc-adapter-log.txt` to your bug report.
 
 # Using another controller as the GamePad (very experimental)
 Set **Pro Controller as** or **Wii Remote + Nunchuk as** to **GamePad (experimental)**. This is new and only tested in Splatoon so far, where buttons, sticks and gyro work. It may not work at all in other games.
@@ -83,6 +107,7 @@ ZR = SHAKE
 - The file is loaded when a game starts and when you close the plugin settings, so you can edit it without rebooting.
 - Lines with mistakes are skipped. The next time you open the plugin settings, they show how many there were.
 - Sections are named `[controller_mode]`, for example `[gamepad_pro]` or `[nunchuk_sideways]`.
+- GameCube sections are `[gamecube_sideways]` and `[gamecube_pro]`.
 - `SHAKE` works in the Sideways Remote modes only. It is experimental and may not work in every game.
 
 # Building
