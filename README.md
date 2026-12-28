@@ -51,7 +51,6 @@ Open the Aroma plugin settings (L + D-pad Down + Minus on the GamePad) to choose
 | Z | - | R |
 | Start | Plus | Plus |
 | Z + Start | Minus | Minus |
-| L + R + Start | HOME | HOME |
 
 Plus, Minus and HOME stay the same on the other controllers.
 
@@ -69,6 +68,7 @@ You need a GameCube controller adapter for the Wii U. If it has a switch, set it
 
 - **The port is the controller number**: port 1 is Player 1's controller and so on. Use a port whose number no other controller has. If a slot is taken, the other controller keeps it.
 - Only the adapter's black USB plug is needed. There is no rumble yet.
+- There is no HOME button yet. Use the one on the GamePad.
 - Don't touch the sticks while plugging in the controller, that position becomes the middle.
 - It only works in games, not in the Wii U Menu. Pro Controller mode only works in games that support the Pro Controller.
 - In Super Smash Bros. the plugin leaves the adapter alone, as the game supports it by itself.
