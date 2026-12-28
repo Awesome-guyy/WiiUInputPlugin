@@ -34,6 +34,9 @@ bool GcParse(const uint8_t *report, uint32_t size, GcPad (&pads)[4]);
 bool GcRead(int port, GcInput &input);
 uint32_t GcReportCount();       // goes up with every report, to notice new data
 
+void GcRumble(int port, bool on);   // needs the adapter's grey USB plug
+void GcRumbleOff();                 // all ports
+
 void GcReset();             // call when a game starts, before GcStart
 void GcStart();
 void GcStop();

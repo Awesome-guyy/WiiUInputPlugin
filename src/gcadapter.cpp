@@ -1,5 +1,6 @@
 #include "gcadapter.h"
 #include <coreinit/cache.h>
+#include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <nsyshid/hid.h>
 #include <malloc.h>
@@ -16,8 +17,12 @@ constexpr uint16_t ADAPTER_VID = 0x057E;
 constexpr uint16_t ADAPTER_PID = 0x0337;
 constexpr uint8_t  REPORT_INPUT = 0x21;
 constexpr uint8_t  COMMAND_START = 0x13;
+constexpr uint8_t  COMMAND_RUMBLE = 0x11;     // followed by one byte per port, 1 = on
+constexpr uint32_t RUMBLE_SIZE = 5;
 constexpr uint32_t BUFFER_SIZE = 0x40;
 constexpr int MAX_ERRORS_IN_A_ROW = 20;
+constexpr int MAX_RUMBLE_ERRORS = 5;            // in a row, then rumble stays off until the adapter is replugged
+constexpr int RUMBLE_STOP_MS = 50;              // how long to wait for the motors to stop when a game closes
 
 // How far the sticks move from the middle. Slightly less than most controllers can do,
 // so that worn sticks reach the edge too.
@@ -60,13 +65,19 @@ static void ForgetPads() {
 static HIDClient client;
 static bool running = false;
 static int startError = 0;
-static uint8_t *txBuffer, *rxBuffer;            // the USB hardware needs them aligned
+static uint8_t *txBuffer, *rxBuffer, *rumbleBuffer;            // the USB hardware needs them aligned
 static uint32_t rxSize;
 static OSTime resetTime;
 
 static std::atomic<uint32_t> session;           // replies to an earlier start are ignored
 static std::atomic<bool> attached, gaveUp;
 static std::atomic<uint32_t> adapterHandle, reportCount, errorCount, otherDevices;
+
+// Rumble: one bit per port. Only one command is on its way at a time, the newest state is sent after it.
+static std::atomic<uint32_t> rumbleWanted, rumbleSent, rumbleCommands, rumbleErrors;
+static std::atomic<bool> rumbleBusy;
+static std::atomic<int> rumbleErrorsInARow;
+
 static OSTime firstReportTime, lastReportTime;
 static int errorsInARow, lastError;
 static uint8_t firstReport[BUFFER_SIZE], lastOddReport[BUFFER_SIZE];
@@ -95,6 +106,63 @@ bool GcParse(const uint8_t *report, uint32_t size, GcPad (&out)[4]) {
     return true;
 }
 
+static bool IsCurrent(uint32_t handle, void *context) {
+    return attached && handle == adapterHandle && (uint32_t) (uintptr_t) context == session;
+}
+
+static void SendRumble();
+
+static void RumbleFailed(int error) {
+    ++rumbleErrors;
+    if (++rumbleErrorsInARow == 1) Log("rumble error %d", error);
+    if (rumbleErrorsInARow == MAX_RUMBLE_ERRORS) Log("gave up on rumble");
+}
+
+static void RumbleDone(uint32_t handle, int32_t error, uint8_t *, uint32_t, void *context) {
+    if (!IsCurrent(handle, context)) return;
+    if (error == 0) {
+        rumbleErrorsInARow = 0;
+    } else {
+        rumbleSent = ~0u;       // unknown, so send the state again
+        RumbleFailed(error);
+    }
+    rumbleBusy = false;
+    SendRumble();
+}
+
+// Sends the wanted state if it isn't the current one. Does not wait, any thread can call it.
+static void SendRumble() {
+    while (rumbleWanted != rumbleSent) {
+        // Before the first report the adapter may still be starting
+        if (!attached || !rumbleBuffer || reportCount == 0 || rumbleErrorsInARow >= MAX_RUMBLE_ERRORS) return;
+        if (rumbleBusy.exchange(true)) return;      // RumbleDone continues
+
+        const uint32_t wanted = rumbleWanted;
+        rumbleBuffer[0] = COMMAND_RUMBLE;
+        for (int i = 0; i < 4; ++i) rumbleBuffer[1 + i] = wanted >> i & 1;
+        DCFlushRange(rumbleBuffer, BUFFER_SIZE);
+        rumbleSent = wanted;
+        if (rumbleCommands++ == 0) Log("first rumble command, ports %X", wanted);
+        const int32_t res = HIDWrite(adapterHandle, rumbleBuffer, RUMBLE_SIZE, RumbleDone, (void *) (uintptr_t) session.load());
+        if (res >= 0) return;
+
+        rumbleSent = ~0u;
+        RumbleFailed(res);
+        rumbleBusy = false;
+    }
+}
+
+void GcRumble(int port, bool on) {
+    if (on) rumbleWanted |= 1u << port;
+    else    rumbleWanted &= ~(1u << port);
+    SendRumble();
+}
+
+void GcRumbleOff() {
+    rumbleWanted = 0;
+    SendRumble();
+}
+
 static void HandleReport(const uint8_t *report, uint32_t size) {
     GcPad now[4];
     if (!GcParse(report, size, now)) {
@@ -119,6 +187,7 @@ static void HandleReport(const uint8_t *report, uint32_t size) {
         if (now[i].connected != pads[i].connected) {
             if (now[i].connected) Log("port %d: controller connected, type %02X", i + 1, raw[0]);
             else                  Log("port %d: controller gone", i + 1);
+            GcRumble(i, false);
 
             // Like a GameCube does: the position while connecting is the middle
             uint8_t center[4];
@@ -183,10 +252,6 @@ bool GcRead(int port, GcInput &input) {
 
 uint32_t GcReportCount() {
     return reportCount;
-}
-
-static bool IsCurrent(uint32_t handle, void *context) {
-    return attached && handle == adapterHandle && (uint32_t) (uintptr_t) context == session;
 }
 
 static void ReadDone(uint32_t handle, int32_t error, uint8_t *buffer, uint32_t size, void *context);
@@ -272,6 +337,9 @@ static int32_t DeviceChanged(HIDClient *, HIDDevice *device, HIDAttachEvent even
     errorsInARow = 0;
     lastError = 0;
     gaveUp = false;
+    rumbleWanted = rumbleSent = 0;
+    rumbleErrorsInARow = 0;
+    rumbleBusy = false;
     attached = true;
 
     // Some third-party adapters stay silent without this. Others may refuse it, which is fine.
@@ -294,6 +362,9 @@ void GcReset() {
     startError = 0;
     attached = gaveUp = false;
     adapterHandle = reportCount = errorCount = otherDevices = 0;
+    rumbleWanted = rumbleSent = rumbleCommands = rumbleErrors = 0;
+    rumbleErrorsInARow = 0;
+    rumbleBusy = false;
     lastOddSize = 0;
     ForgetPads();
     memset(summary, 0, sizeof(summary));
@@ -305,6 +376,7 @@ void GcStart() {
     if (running) return;
     if (!txBuffer) txBuffer = (uint8_t *) memalign(0x40, BUFFER_SIZE);
     if (!rxBuffer) rxBuffer = (uint8_t *) memalign(0x40, BUFFER_SIZE);
+    if (!rumbleBuffer) rumbleBuffer = (uint8_t *) memalign(0x40, BUFFER_SIZE);     // works without it
     if (!txBuffer || !rxBuffer) {
         startError = -1;
         GcNote("out of memory");
@@ -323,6 +395,11 @@ void GcStart() {
 
 void GcStop() {
     if (!running) return;
+
+    // The motors would keep going otherwise
+    GcRumbleOff();
+    for (int ms = 0; ms < RUMBLE_STOP_MS && attached && rumbleBusy; ms += 5) OSSleepTicks(OSMillisecondsToTicks(5));
+
     running = false;
     ++session;
     attached = false;
@@ -372,6 +449,7 @@ bool GcSaveLog(const char *path, uint32_t titleId, const std::string &extra) {
     const int ms = reports > 1 ? (int) OSTicksToMilliseconds(lastReportTime - firstReportTime) : 0;
     fprintf(file, "reports: %u (%u per second), read errors: %u\n", (unsigned) reports,
             ms > 0 ? (unsigned) ((uint64_t) reports * 1000 / ms) : 0, (unsigned) errorCount);
+    fprintf(file, "rumble commands: %u, errors: %u\n", (unsigned) rumbleCommands, (unsigned) rumbleErrors);
     fprintf(file, "%s\n", extra.c_str());
     if (reports > 0)     WriteBytes(file, "first report", firstReport, GC_REPORT_SIZE);
     if (lastOddSize > 0) WriteBytes(file, "unexpected report", lastOddReport, lastOddSize);
