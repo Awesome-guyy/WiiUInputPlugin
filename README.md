@@ -67,7 +67,7 @@ Set **GamePad as** in the plugin settings. It is off by default.
 You need a GameCube controller adapter for the Wii U. If it has a switch, set it to Wii U mode. Set **GameCube controllers as** in the plugin settings, it is off by default.
 
 - **The port is the controller number**: port 1 is Player 1's controller and so on. Use a port whose number no other controller has. If a slot is taken, the other controller keeps it.
-- Only the adapter's black USB plug is needed. There is no rumble yet.
+- Only the adapter's black USB plug is needed. For rumble, plug in the grey one too.
 - There is no HOME button yet. Use the one on the GamePad.
 - Don't touch the sticks while plugging in the controller, that position becomes the middle.
 - It only works in games, not in the Wii U Menu. Pro Controller mode only works in games that support the Pro Controller.

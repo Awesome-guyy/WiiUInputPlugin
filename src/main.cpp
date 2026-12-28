@@ -29,7 +29,7 @@
 
 WUPS_PLUGIN_NAME("WiiUInputPlugin");
 WUPS_PLUGIN_DESCRIPTION("Use a Classic, Nunchuk, GamePad or GameCube controller as another controller. Based on gamepadtopro by capitalistspz");
-WUPS_PLUGIN_VERSION("v1.3.0");
+WUPS_PLUGIN_VERSION("v1.4.0");
 WUPS_PLUGIN_AUTHOR("awesome, capitalistspz");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -911,6 +911,7 @@ void slotItemChanged(ConfigItemIntegerRange *item, int newValue) {
 
 WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle rootHandle) {
     configMenuOpen = true;
+    GcRumbleOff();      // the game can't turn it off while the menu is open
     WUPSConfigCategory root = WUPSConfigCategory(rootHandle);
 
     // If one item can't be created, show why and keep the rest of the menu usable
@@ -1473,7 +1474,10 @@ DECL_FUNCTION(void, WPADRead, WPADChan chan, void *buffer) {
 }
 
 DECL_FUNCTION(void, WPADControlMotor, WPADChan chan, BOOL enabled) {
-    if (IsGcChan(chan)) return;     // no rumble yet
+    if (IsGcChan(chan)) {
+        GcRumble(chan, enabled && WPADIsMotorEnabled());
+        return;
+    }
     if (!IsGamepadChan(chan)) {
         real_WPADControlMotor(chan, enabled);
         return;
