@@ -21,11 +21,28 @@ struct BoardMotion {
 
 void BoardReset();
 void BoardSetFlip(bool leftRight, bool forwardBack);
+void BoardSetStrength(float factor);         // 1 = normal
 void BoardUpdate(const double (&kg)[BOARD_SENSORS], float seconds);     // seconds since the last update
 BoardMotion BoardGet();
 
 // The game re-centers the gyro
 void BoardSetAngle(float pitch, float yaw);
+
+// An empty board does not read 0: every sensor has its own offset, up to 160 kg on a real board.
+// This learns the offsets while the board is empty and subtracts them.
+struct BoardEmpty {
+    double offset[BOARD_SENSORS] = {};
+    bool known = false;
+
+    // libraryEmpty: does the system's library say that nobody is on the board?
+    void Learn(const double (&kg)[BOARD_SENSORS], bool libraryEmpty, float seconds);
+    void Subtract(double (&kg)[BOARD_SENSORS]) const;
+
+private:
+    double reference[BOARD_SENSORS] = {}, sum[BOARD_SENSORS] = {};
+    int count = 0;
+    float steadyTime = 0.0f;
+};
 
 // Weight from the sensors' raw values, in case the system's own conversion does not work. Roughly in kg.
 // The lowest value seen so far counts as empty, so the board has to be connected before stepping on it.

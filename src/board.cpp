@@ -4,26 +4,34 @@
 
 constexpr float PI = 3.14159265f;
 constexpr double STEP_ON_KG = 10.0, STEP_OFF_KG = 5.0;
-constexpr float CENTER_SECONDS = 1.0f;          // stand still for this long after stepping on
+constexpr float CENTER_SECONDS = 0.8f;          // stand still for this long after stepping on
+constexpr float CENTER_GIVE_UP_SECONDS = 5.0f;  // for those who can't stand still
+constexpr float CENTER_TOLERANCE = 0.12f;
 constexpr float SMOOTH_SECONDS = 0.08f;
-constexpr float DEAD_ZONE = 0.15f;              // part of the full lean
-constexpr float FULL_LEAN_X = 0.40f;            // share of the weight that has to move for a full lean
-constexpr float FULL_LEAN_Y = 0.30f;
+
+// Shares of the weight, measured with a real player: standing still wobbles by up to 0.05 left/right and
+// 0.1 forward/back, a comfortable lean reaches about 0.65 and 0.45
+constexpr float DEAD_LEAN_X = 0.08f, FULL_LEAN_X = 0.60f;
+constexpr float DEAD_LEAN_Y = 0.12f, FULL_LEAN_Y = 0.45f;
+constexpr float RECENTER_SECONDS = 10.0f;       // the middle slowly follows small changes of the posture
+constexpr double ONE_FOOT_SHARE = 0.75;         // less than this part of the full weight
+constexpr float CURVE = 1.3f;                   // more than 1: small leans are easier to control
+
 constexpr float TURNS_PER_SECOND = 120.0f / 360.0f;
 constexpr float MAX_TILT = 35.0f / 360.0f;
 constexpr float TILT_PER_SECOND = 120.0f / 360.0f;
 
 static bool standing, centered;
-static float centerTime, centerX, centerY, smoothX, smoothY;
+static float standTime, centerTime, centerRefX, centerRefY, centerX, centerY, smoothX, smoothY;
+static double centerRefTotal;
+static float strength = 1.0f;
 static float yaw, pitch, pitchOffset;           // in turns
 static bool flipX, flipY;
 static BoardMotion motion;
 
-static float Shape(float lean, float full) {
-    const float value = std::clamp(lean / full, -1.0f, 1.0f);
-    const float size = std::fabs(value);
-    if (size <= DEAD_ZONE) return 0.0f;
-    return std::copysign((size - DEAD_ZONE) / (1.0f - DEAD_ZONE), value);
+static float Shape(float lean, float dead, float full) {
+    const float size = std::clamp((std::fabs(lean) - dead) / (full - dead), 0.0f, 1.0f);
+    return std::copysign(std::pow(size, CURVE), lean);
 }
 
 static void WriteMotion(float pitchSpeed, float yawSpeed) {
@@ -48,6 +56,10 @@ void BoardReset() {
 void BoardSetFlip(bool leftRight, bool forwardBack) {
     flipX = leftRight;
     flipY = forwardBack;
+}
+
+void BoardSetStrength(float factor) {
+    strength = factor;
 }
 
 void BoardSetAngle(float newPitch, float newYaw) {
@@ -75,7 +87,7 @@ void BoardUpdate(const double (&kg)[BOARD_SENSORS], float seconds) {
     if (!standing) {
         standing = true;
         centered = false;
-        centerTime = 0.0f;
+        standTime = centerTime = 0.0f;
         smoothX = x;
         smoothY = y;
     }
@@ -84,27 +96,68 @@ void BoardUpdate(const double (&kg)[BOARD_SENSORS], float seconds) {
     smoothY += (y - smoothY) * follow;
 
     if (!centered) {
-        // Nobody stands exactly in the middle, so the first moment decides what "straight" is
-        const float slow = 1.0f - std::exp(-seconds / (CENTER_SECONDS / 4));
-        if (centerTime == 0.0f) { centerX = x; centerY = y; }
-        centerX += (x - centerX) * slow;
-        centerY += (y - centerY) * slow;
-        centerTime += seconds;
+        // Nobody stands exactly in the middle, so "straight" is how the player stands once both feet are on
+        standTime += seconds;
+        const bool steady = std::fabs(smoothX - centerRefX) < CENTER_TOLERANCE && std::fabs(smoothY - centerRefY) < CENTER_TOLERANCE
+                         && std::fabs(total - centerRefTotal) < 0.1 * total;
+        if (centerTime == 0.0f || (!steady && standTime < CENTER_GIVE_UP_SECONDS)) {
+            centerRefX = centerX = smoothX;
+            centerRefY = centerY = smoothY;
+            centerRefTotal = total;
+            centerTime = 0.0f;
+        }
+        centerTime += std::max(seconds, 0.001f);
+        const float weight = std::min(seconds / centerTime, 1.0f);      // average since then
+        centerX += (smoothX - centerX) * weight;
+        centerY += (smoothY - centerY) * weight;
         if (centerTime < CENTER_SECONDS) return;
         centered = motion.active = true;
         pitch = 0.0f;
     }
 
-    motion.leanX = Shape(smoothX - centerX, FULL_LEAN_X);
-    motion.leanY = Shape(smoothY - centerY, FULL_LEAN_Y);
+    const float leanX = smoothX - centerX, leanY = smoothY - centerY;
+    motion.leanX = Shape(leanX, DEAD_LEAN_X, FULL_LEAN_X);
+    motion.leanY = Shape(leanY, DEAD_LEAN_Y, FULL_LEAN_Y);
+    // One foot is off the board: the player is stepping off or on again, not leaning
+    if (total < ONE_FOOT_SHARE * centerRefTotal) motion.leanX = motion.leanY = 0.0f;
+    else if (motion.leanX == 0.0f && motion.leanY == 0.0f) {
+        const float slow = 1.0f - std::exp(-seconds / RECENTER_SECONDS);
+        centerX += leanX * slow;
+        centerY += leanY * slow;
+    }
 
     // Right-handed: turning right and looking down are both negative
-    const float yawSpeed = (flipX ? 1.0f : -1.0f) * motion.leanX * TURNS_PER_SECOND;
-    const float target   = (flipY ? 1.0f : -1.0f) * motion.leanY * MAX_TILT;
+    const float yawSpeed = (flipX ? 1.0f : -1.0f) * motion.leanX * TURNS_PER_SECOND * strength;
+    const float target   = (flipY ? 1.0f : -1.0f) * motion.leanY * MAX_TILT * strength;
     const float step = std::clamp(target - pitch, -TILT_PER_SECOND * seconds, TILT_PER_SECOND * seconds);
     yaw += yawSpeed * seconds;
     pitch += step;
     WriteMotion(seconds > 0.0f ? step / seconds : 0.0f, yawSpeed);
+}
+
+void BoardEmpty::Learn(const double (&kg)[BOARD_SENSORS], bool libraryEmpty, float seconds) {
+    constexpr float STEADY_SECONDS = 0.5f;
+    constexpr double TOLERANCE_KG = 0.5;
+    bool steady = libraryEmpty && count > 0;
+    for (int i = 0; i < BOARD_SENSORS; ++i) steady = steady && std::fabs(kg[i] - reference[i]) < TOLERANCE_KG;
+    if (!steady) {
+        for (int i = 0; i < BOARD_SENSORS; ++i) { reference[i] = kg[i]; sum[i] = 0.0; }
+        count = libraryEmpty ? 1 : 0;
+        for (int i = 0; i < BOARD_SENSORS; ++i) sum[i] = kg[i] * count;
+        steadyTime = 0.0f;
+        return;
+    }
+    for (int i = 0; i < BOARD_SENSORS; ++i) sum[i] += kg[i];
+    ++count;
+    steadyTime += seconds;
+    if (steadyTime < STEADY_SECONDS) return;
+    for (int i = 0; i < BOARD_SENSORS; ++i) offset[i] = sum[i] / count;
+    known = true;
+    count = 0;      // start over, in case it changes later
+}
+
+void BoardEmpty::Subtract(double (&kg)[BOARD_SENSORS]) const {
+    for (int i = 0; i < BOARD_SENSORS; ++i) kg[i] = std::max(kg[i] - offset[i], 0.0);
 }
 
 bool BoardRawScale::Convert(const uint16_t (&raw)[BOARD_SENSORS], double (&kg)[BOARD_SENSORS]) {

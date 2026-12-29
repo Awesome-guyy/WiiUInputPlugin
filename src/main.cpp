@@ -51,6 +51,7 @@ WUPS_USE_STORAGE("WiiUInputPlugin");
 #define GCMODE_CONFIG_ID  "gcmode"
 #define BOARD_CONFIG_ID   "boardmode"
 #define BOARDFLIP_CONFIG_ID "boardflip"
+#define BOARDSTRENGTH_CONFIG_ID "boardstrength"
 
 #define PLUGIN_FOLDER "fs:/vol/external01/WiiUInputPlugin"
 #define LAYOUT_FOLDER PLUGIN_FOLDER "/Layouts/"
@@ -73,6 +74,8 @@ static int  gpMode = MODE_OFF;        // GamePad
 static int  gcMode = MODE_OFF;        // GameCube controllers on the USB adapter
 static int  boardMode = 0;            // Balance Board, see BoardMode
 static int  boardFlip = 0;            // 1 = flip left/right, 2 = flip up/down, 3 = both
+static int  boardStrength = 100;      // in percent
+static int  boardEmpty[4] = {};       // what each sensor reads on an empty board, in 10 g, all 0 = not known
 static int  gpSlot = 1;               // controller slot the GamePad takes over, from 1
 static std::string layoutFile;        // file name inside LAYOUT_FOLDER, empty = built-in
 
@@ -848,8 +851,8 @@ struct BoardSample {
     float kg[BOARD_SENSORS];
     uint16_t raw[BOARD_SENSORS];
     float leanX, leanY, pitch, yaw;
-    char source;                        // where the weight came from: K = KPAD, W = WBCRead, R = raw values, - = nowhere
-    int16_t kpadError, calibration, wbcResult;
+    char source;                        // where the weight came from: W = WBCRead, R = raw values, - = nowhere
+    int16_t wbcResult;
     int8_t temperature;
     uint8_t battery;
 };
@@ -869,6 +872,7 @@ static int boardLastProbe[7];
 static int boardLastFormat = -1;
 static bool boardWoken = false, boardFormatSet = false;
 static BoardRawScale boardScale;
+static BoardEmpty boardOffsets;         // kept between games, it hardly changes
 static GyroCheck gyroCheck;
 static VPADStatus boardRealPad = {};    // the real GamePad's newest sample, for the log
 static OSTime boardRealPadTime = 0;
@@ -900,7 +904,6 @@ static void ForgetBoard() {
     boardLastFormat = -1;
     boardWoken = boardFormatSet = false;
     boardScale = {};
-    for (int &probe : boardLastProbe) probe = -999;
     BoardReset();
 }
 
@@ -960,23 +963,7 @@ static void UpdateBoard() {
         sample.source = '-';
         double kg[BOARD_SENSORS] = {};
 
-        // Way 1: the library's own weights
-        static KPADStatus samples[16];                  // too big for some games' stacks
-        KPADError error = KPAD_ERROR_OK;
-        const int32_t n = real_KPADReadEx((KPADChan) chan, samples, std::size(samples), &error);
-        static double kpadKg[BOARD_SENSORS];
-        static int kpadResult, kpadCalibration;
-        if (n > 0 && samples[0].extensionType == WPAD_EXT_BALANCE_BOARD) {
-            memcpy(kpadKg, samples[0].balance.weights, sizeof(kpadKg));
-            kpadResult = samples[0].balance.error;
-            kpadCalibration = samples[0].balance.calibration;
-        } else if (n > 0) {
-            kpadResult = -100 - samples[0].extensionType;
-        } else if (error != KPAD_ERROR_NO_SAMPLES) {
-            kpadResult = -10 + error;
-        }
-
-        // Ways 2 and 3: WBCRead and the raw values
+        // From WBCRead, or from the raw values if that fails. KPADRead has weights too, but always with an error.
         double wbcKg[BOARD_SENSORS] = {}, rawKg[BOARD_SENSORS] = {};
         int wbcResult = -999;
         bool rawUsable = false;
@@ -995,12 +982,15 @@ static void UpdateBoard() {
             }
         }
 
-        if (kpadResult == 0 && UsableWeights(kpadKg)) {
-            memcpy(kg, kpadKg, sizeof(kg));
-            sample.source = 'K';
-        } else if (wbcResult >= 0 && UsableWeights(wbcKg)) {
+        const float seconds = std::clamp((float) OSTicksToMilliseconds(now - boardUpdateTime) / 1000.0f, 0.0f, 0.1f);
+        if (wbcResult >= 0 && UsableWeights(wbcKg)) {
             memcpy(kg, wbcKg, sizeof(kg));
             sample.source = 'W';
+            const bool wasKnown = boardOffsets.known;
+            boardOffsets.Learn(kg, wbcResult == 0, seconds);
+            if (boardOffsets.known) boardOffsets.Subtract(kg);
+            else                    memset(kg, 0, sizeof(kg));     // can't tell the player's weight yet
+            if (boardOffsets.known && !wasKnown) LogBoard("measured the empty board", 1);
         } else if (rawUsable) {
             memcpy(kg, rawKg, sizeof(kg));
             sample.source = 'R';
@@ -1017,7 +1007,6 @@ static void UpdateBoard() {
             }
         }
 
-        const float seconds = std::clamp((float) OSTicksToMilliseconds(now - boardUpdateTime) / 1000.0f, 0.0f, 0.1f);
         if (seconds > 0.0f) {
             BoardUpdate(kg, seconds);
             boardUpdateTime = now;
@@ -1031,9 +1020,7 @@ static void UpdateBoard() {
             sample.leanY = m.leanY;
             sample.pitch = m.angle.x;
             sample.yaw   = m.angle.y;
-            sample.kpadError   = (int16_t) kpadResult;
-            sample.calibration = (int16_t) kpadCalibration;
-            sample.wbcResult   = (int16_t) wbcResult;
+            sample.wbcResult = (int16_t) wbcResult;
             boardSamples[boardSampleCount++ % std::size(boardSamples)] = sample;
         }
     }
@@ -1080,6 +1067,7 @@ static std::string BoardStatus() {
     if (!kpadReady)          return "Board: waiting for the game";
     if (boardChan < 0)       return "Board: not connected, press its power button";
     if (boardSampleCount == 0 || boardSamples[(boardSampleCount - 1) % std::size(boardSamples)].source == '-') return "Board: connected, no weight data";
+    if (!boardOffsets.known && boardSamples[(boardSampleCount - 1) % std::size(boardSamples)].source == 'W') return "Board: step off for a second, to measure it empty";
     return BoardGet().active ? "Board: works" : "Board: connected, stand on it";
 }
 
@@ -1089,7 +1077,9 @@ static void SaveBoardLog() {
     if (!file) return;
     auto seconds = [](OSTime time) { return (double) OSTicksToMilliseconds(time - gameStartTime) / 1000.0; };
 
-    fprintf(file, "Balance Board log, game %08X\n%s\nflip: %d\n", (unsigned) titleId, BoardStatus().c_str(), boardFlip);
+    fprintf(file, "Balance Board log, game %08X\n%s\nflip: %d, strength: %d%%\n", (unsigned) titleId, BoardStatus().c_str(), boardFlip, boardStrength);
+    fprintf(file, "empty board: %.2f %.2f %.2f %.2f (known: %d)\n", boardOffsets.offset[0], boardOffsets.offset[1],
+            boardOffsets.offset[2], boardOffsets.offset[3], boardOffsets.known);
     if (kpadReady) fprintf(file, "boards allowed: %d\n", (int) WPADIsEnabledWBC());
 
     const VPADStatus &v = boardRealPad;
@@ -1109,13 +1099,13 @@ static void SaveBoardLog() {
         fprintf(file, "%.3f s  %s: %d\n", seconds(boardEvents[i].time), boardEvents[i].what, boardEvents[i].value);
     }
 
-    fprintf(file, "\nWeight in kg and raw values: top right, bottom right, top left, bottom left\n");
+    fprintf(file, "\nWeight in kg (without the empty board) and raw values: top right, bottom right, top left, bottom left\n");
     const uint32_t kept = std::min<uint32_t>(boardSampleCount, std::size(boardSamples));
     for (uint32_t i = boardSampleCount - kept; i < boardSampleCount; ++i) {
         const BoardSample &b = boardSamples[i % std::size(boardSamples)];
-        fprintf(file, "%.1f s  %c %.1f %.1f %.1f %.1f  raw %u %u %u %u  lean %.2f %.2f  pitch %.3f yaw %.3f  kpad %d cal %d wbc %d temp %d bat %u\n",
+        fprintf(file, "%.1f s  %c %.1f %.1f %.1f %.1f  raw %u %u %u %u  lean %.2f %.2f  pitch %.3f yaw %.3f  wbc %d temp %d bat %u\n",
                 seconds(b.time), b.source, b.kg[0], b.kg[1], b.kg[2], b.kg[3], b.raw[0], b.raw[1], b.raw[2], b.raw[3],
-                b.leanX, b.leanY, b.pitch, b.yaw, b.kpadError, b.calibration, b.wbcResult, b.temperature, b.battery);
+                b.leanX, b.leanY, b.pitch, b.yaw, b.wbcResult, b.temperature, b.battery);
     }
     fclose(file);
 }
@@ -1163,6 +1153,12 @@ static const WUPSConfigItemMultipleValues::ValuePair kBoardFlipValues[] = {
     {1, "Flip left/right"},
     {2, "Flip up/down"},
     {3, "Flip both"},
+};
+
+static const WUPSConfigItemMultipleValues::ValuePair kBoardStrengthValues[] = {
+    {50,  "Weak"},
+    {100, "Normal"},
+    {160, "Strong"},
 };
 
 template<size_t N>
@@ -1245,8 +1241,10 @@ void gcModeItemChanged(ConfigItemMultipleValues *item, uint32_t newValue) {
 }
 
 void boardItemChanged(ConfigItemMultipleValues *item, uint32_t newValue) {
-    if (std::string_view(BOARD_CONFIG_ID) == item->identifier) boardMode = (int) newValue;
-    else                                                       boardFlip = (int) newValue;
+    const std::string_view id = item->identifier;
+    if (id == BOARD_CONFIG_ID)         boardMode = (int) newValue;
+    if (id == BOARDFLIP_CONFIG_ID)     boardFlip = (int) newValue;
+    if (id == BOARDSTRENGTH_CONFIG_ID) boardStrength = (int) newValue;
     WUPSStorageAPI::Store(item->identifier, (int) newValue);
 }
 
@@ -1339,6 +1337,11 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
                 (int32_t) BOARD_OFF, (int32_t) boardMode,
                 kBoardModeValues, &boardItemChanged); });
 
+        add("Board strength", [&] { return WUPSConfigItemMultipleValues::CreateFromValue(
+                BOARDSTRENGTH_CONFIG_ID, "Balance Board strength",
+                100, (int32_t) boardStrength,
+                kBoardStrengthValues, &boardItemChanged); });
+
         add("Board direction", [&] { return WUPSConfigItemMultipleValues::CreateFromValue(
                 BOARDFLIP_CONFIG_ID, "Balance Board direction",
                 0, (int32_t) boardFlip,
@@ -1372,7 +1375,25 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
     return WUPSCONFIG_API_CALLBACK_RESULT_SUCCESS;
 }
 
+static void ApplyBoardSettings() {
+    BoardSetFlip(boardFlip & 1, boardFlip & 2);
+    BoardSetStrength((float) boardStrength / 100.0f);
+}
+
+static const char *const kBoardEmptyIds[BOARD_SENSORS] = {"boardempty0", "boardempty1", "boardempty2", "boardempty3"};
+
+// Remembers the empty board, so that it also works when someone already stands on it
+static void StoreEmptyBoard() {
+    if (!boardOffsets.known) return;
+    for (int i = 0; i < BOARD_SENSORS; ++i) {
+        const int value = (int) std::lround(boardOffsets.offset[i] * 100.0);
+        if (value != boardEmpty[i]) WUPSStorageAPI::Store(kBoardEmptyIds[i], value);
+        boardEmpty[i] = value;
+    }
+}
+
 void ConfigMenuClosedCallback() {
+    StoreEmptyBoard();
     WUPSStorageAPI::SaveStorage();
     LoadLayout();   // also picks up edits to the file
 
@@ -1389,7 +1410,7 @@ void ConfigMenuClosedCallback() {
     UpdateGcAdapter();
     UpdateRemotes();
     ForgetBoard();
-    BoardSetFlip(boardFlip & 1, boardFlip & 2);
+    ApplyBoardSettings();
 }
 
 INITIALIZE_PLUGIN() {
@@ -1415,7 +1436,14 @@ INITIALIZE_PLUGIN() {
     FixMode(gcMode,  kGcModeValues,      MODE_OFF);
     FixMode(boardMode, kBoardModeValues, BOARD_OFF);
     FixMode(boardFlip, kBoardFlipValues, 0);
-    BoardSetFlip(boardFlip & 1, boardFlip & 2);
+    WUPSStorageAPI::GetOrStoreDefault(BOARDSTRENGTH_CONFIG_ID, boardStrength, 100);
+    FixMode(boardStrength, kBoardStrengthValues, 100);
+    for (int i = 0; i < BOARD_SENSORS; ++i) {
+        WUPSStorageAPI::GetOrStoreDefault(kBoardEmptyIds[i], boardEmpty[i], 0);
+        boardOffsets.offset[i] = boardEmpty[i] / 100.0;
+        boardOffsets.known |= boardEmpty[i] != 0;
+    }
+    ApplyBoardSettings();
     WUPSStorageAPI::GetOrStoreDefault(LAYOUT_CONFIG_ID, layoutFile, std::string());
     WUPSStorageAPI::SaveStorage();
 
@@ -1434,6 +1462,7 @@ ON_APPLICATION_START() {
     remotesOff = remotesKeptOn = false;
     LibraryForget();
     ForgetBoard();
+    for (int &probe : boardLastProbe) probe = -999;
     boardEventCount = 0;
     boardSampleCount = 0;
     boardUpdateTime = boardSampleTime = boardRealPadTime = 0;

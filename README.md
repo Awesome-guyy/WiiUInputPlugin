@@ -66,7 +66,7 @@ Set **GamePad as** in the plugin settings. It is off by default.
 - Don't use the original gamepadtopro plugin at the same time.
 
 # Using a Wii Balance Board (debug)
-Set **Balance Board** to Gyro in the plugin settings. Step on it, stand still for a second, then lean: left and right turn, forward and back look down and up. If a direction is the wrong way round, change **Balance Board direction**.
+Set **Balance Board** to Gyro in the plugin settings. Turn the board on and leave it empty for a second, so that the plugin can measure it. Then step on it, stand still for a second and lean: left and right turn, forward and back look down and up. If a direction is the wrong way round, change **Balance Board direction**. **Balance Board strength** changes how far a lean goes.
 
 This is a test version. It saves `sd:/WiiUInputPlugin/board-log.txt` when you open the plugin settings in a game. **That file contains your weight.**
 
