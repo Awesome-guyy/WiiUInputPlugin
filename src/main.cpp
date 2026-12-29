@@ -29,10 +29,11 @@
 #include "layout.h"
 #include "library.h"
 #include "padscore_extra.h"
+#include "presses.h"
 
 WUPS_PLUGIN_NAME("WiiUInputPlugin");
 WUPS_PLUGIN_DESCRIPTION("Use a Classic, Nunchuk, GamePad or GameCube controller as another controller. Based on gamepadtopro by capitalistspz");
-WUPS_PLUGIN_VERSION("v1.5.0");
+WUPS_PLUGIN_VERSION("v1.5.1");
 WUPS_PLUGIN_AUTHOR("awesome, capitalistspz");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -251,6 +252,10 @@ static bool ProSubstitute(WPADExtensionType ext, WPADDataFormat &realFormat) {
     if (ext == WPAD_EXT_CLASSIC && ccMode == MODE_PRO) { realFormat = WPAD_FMT_CLASSIC; return true; }
     if (ext == WPAD_EXT_NUNCHUK && ncMode == MODE_PRO) { realFormat = WPAD_FMT_NUNCHUK; return true; }
     return false;
+}
+
+static bool LooseButtons(int chan) {
+    return KPADGetButtonProcMode((KPADChan) chan) == KPAD_BUTTON_PROC_MODE_LOOSE;
 }
 
 // Stick -> sideways D-pad bits
@@ -956,7 +961,8 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
             mkdir(PLUGIN_FOLDER, 0777);
             CtlSave(CTL_LOG_FILE, "plugin on: " + std::to_string(pluginEnabled) + ", modes: classic " + std::to_string(ccMode)
                     + ", nunchuk " + std::to_string(ncMode) + ", pro " + std::to_string(proMode) + ", gamepad " + std::to_string(gpMode)
-                    + ", gamecube " + std::to_string(gcMode) + "\ncontroller library: " + LibraryRange());
+                    + ", gamecube " + std::to_string(gcMode) + "\ncontroller library: " + LibraryRange()
+                    + "\nbutton mode: " + (!kpadReady ? "unknown" : LooseButtons(0) ? "loose" : "tight"));
         }
         if (gcMode != MODE_OFF) {
             if (!IsGame(titleId)) {
@@ -1269,7 +1275,7 @@ DECL_FUNCTION(WPADDataFormat, WPADGetDataFormat, WPADChan chan) {
 }
 
 // KPADReadEx for the slot the GamePad has taken over
-static int32_t ReadGamepad(KPADStatus *data, uint32_t size, KPADError *err) {
+static int32_t ReadGamepad(int chan, KPADStatus *data, uint32_t size, KPADError *err) {
     static VPADStatus samples[16];      // too big for some games' stacks
     static std::mutex samplesMutex;
 
@@ -1290,10 +1296,11 @@ static int32_t ReadGamepad(KPADStatus *data, uint32_t size, KPADError *err) {
         return 0;
     }
 
+    Presses presses(LooseButtons(chan), GamepadHold(samples[0]), prevGamepadHold);
     for (int i = n - 1; i >= 0; --i) {          // oldest to newest
-        const uint32_t hold = GamepadHold(samples[i]);
-        WriteGamepadSample(data[i], samples[i], hold, prevGamepadHold);
-        prevGamepadHold = hold;
+        uint32_t hold = GamepadHold(samples[i]);
+        const uint32_t prev = presses.Next(hold);
+        WriteGamepadSample(data[i], samples[i], hold, prev);
     }
     lastGamepad = samples[0];
     *err = KPAD_ERROR_OK;
@@ -1301,7 +1308,7 @@ static int32_t ReadGamepad(KPADStatus *data, uint32_t size, KPADError *err) {
 }
 
 DECL_FUNCTION(int32_t, KPADReadEx, KPADChan chan, KPADStatus *data, uint32_t size, KPADError *err) {
-    if (IsGamepadChan(chan)) return ReadGamepad(data, size, err);
+    if (IsGamepadChan(chan)) return ReadGamepad(chan, data, size, err);
     if (IsGcChan(chan)) {
         ++gcKpadReads;
         return ReadGc(chan, data, size, err);
@@ -1323,29 +1330,33 @@ DECL_FUNCTION(int32_t, KPADReadEx, KPADChan chan, KPADStatus *data, uint32_t siz
     // Buttons are tracked even while real input is passed through, so that a button
     // held while the config menu closes is not seen as a new press
     const bool convert = ShouldConvert();
-    uint32_t &prev  = prevHold[chan];
-    uint32_t &prevP = prevProHold[chan];
+    auto modeOf = [](const KPADStatus &k) -> int {
+        const int mode = IsClassic(k.extensionType) ? ccMode : IsNunchuk(k.extensionType) ? ncMode : MODE_OFF;
+        // WPADProbe does not fake a Pro Controller while MotionPlus is on, so don't do it here either
+        if (mode == MODE_PRO && k.extensionType != WPAD_EXT_CLASSIC && k.extensionType != WPAD_EXT_NUNCHUK) return MODE_OFF;
+        return mode;
+    };
+    auto pro = [](const KPADStatus &k) { return IsClassic(k.extensionType) ? ProFromClassic(k) : ProFromNunchuk(k); };
+    auto sideways = [](const KPADStatus &k) { return IsClassic(k.extensionType) ? SidewaysFromClassic(k) : SidewaysFromNunchuk(k); };
+
+    const int newestMode = modeOf(data[0]);
+    if (newestMode != MODE_SIDEWAYS) prevHold[chan] = 0;
+    if (newestMode != MODE_PRO)      prevProHold[chan] = 0;
+    const bool loose = LooseButtons(chan);
+    Presses proPresses(loose, newestMode == MODE_PRO ? pro(data[0]).hold : 0, prevProHold[chan]);
+    Presses sidewaysPresses(loose, newestMode == MODE_SIDEWAYS ? sideways(data[0]) : 0, prevHold[chan]);
 
     for (int i = n - 1; i >= 0; --i) {          // oldest to newest
         KPADStatus &k = data[i];
-        const bool isClassic = IsClassic(k.extensionType);
-        int mode = isClassic ? ccMode : IsNunchuk(k.extensionType) ? ncMode : MODE_OFF;
-        // WPADProbe does not fake a Pro Controller while MotionPlus is on, so don't do it here either
-        if (mode == MODE_PRO && k.extensionType != WPAD_EXT_CLASSIC && k.extensionType != WPAD_EXT_NUNCHUK) mode = MODE_OFF;
-
+        const int mode = modeOf(k);
         if (mode == MODE_PRO) {
-            const ProInput in = isClassic ? ProFromClassic(k) : ProFromNunchuk(k);
-            if (convert) WriteProSample(k, in, prevP);
-            prevP = in.hold;
-            prev  = 0;
+            ProInput in = pro(k);
+            const uint32_t prev = proPresses.Next(in.hold);
+            if (convert) WriteProSample(k, in, prev);
         } else if (mode == MODE_SIDEWAYS) {
-            const uint32_t hold = isClassic ? SidewaysFromClassic(k) : SidewaysFromNunchuk(k);
+            uint32_t hold = sideways(k);
+            const uint32_t prev = sidewaysPresses.Next(hold);
             if (convert) WriteSidewaysSample(k, hold, prev);
-            prev  = hold;
-            prevP = 0;
-        } else {
-            prev  = 0;
-            prevP = 0;
         }
     }
     return n;
