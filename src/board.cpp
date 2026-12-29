@@ -19,12 +19,21 @@ constexpr float CURVE = 1.3f;                   // more than 1: small leans are 
 
 constexpr float TURNS_PER_SECOND = 120.0f / 360.0f;
 constexpr float MAX_TILT = 35.0f / 360.0f;
+
+// Smooth style
+constexpr float SMOOTH_DEAD_X = 0.10f, SMOOTH_DEAD_Y = 0.16f;
+constexpr float SMOOTH_FULL = 1.8f;             // full speed at this many times the dead zone
+constexpr float SMOOTH_SPEED = 90.0f / 360.0f;
+constexpr float SMOOTH_EASE_SECONDS = 0.15f;    // how softly it starts and stops
+constexpr float SMOOTH_MAX_TILT = 60.0f / 360.0f;
 constexpr float TILT_PER_SECOND = 120.0f / 360.0f;
 
 static bool standing, centered;
 static float standTime, centerTime, centerRefX, centerRefY, centerX, centerY, smoothX, smoothY;
 static double centerRefTotal;
 static float strength = 1.0f;
+static bool smoothStyle;
+static float speedX, speedY;                    // smooth style: current speed, -1 to 1
 static float yaw, pitch, pitchOffset;           // in turns
 static bool flipX, flipY;
 static BoardMotion motion;
@@ -48,6 +57,7 @@ static void WriteMotion(float pitchSpeed, float yawSpeed) {
 
 void BoardReset() {
     standing = centered = false;
+    speedX = speedY = 0.0f;
     yaw = pitch = pitchOffset = smoothX = smoothY = 0.0f;
     motion = {};
     WriteMotion(0.0f, 0.0f);
@@ -56,6 +66,10 @@ void BoardReset() {
 void BoardSetFlip(bool leftRight, bool forwardBack) {
     flipX = leftRight;
     flipY = forwardBack;
+}
+
+void BoardSetSmooth(bool smooth) {
+    smoothStyle = smooth;
 }
 
 void BoardSetStrength(float factor) {
@@ -78,6 +92,7 @@ void BoardUpdate(const double (&kg)[BOARD_SENSORS], float seconds) {
 
     if (total < (standing ? STEP_OFF_KG : STEP_ON_KG)) {
         standing = centered = motion.active = false;
+        speedX = speedY = 0.0f;
         motion.leanX = motion.leanY = 0.0f;
         return;
     }
@@ -116,8 +131,18 @@ void BoardUpdate(const double (&kg)[BOARD_SENSORS], float seconds) {
     }
 
     const float leanX = smoothX - centerX, leanY = smoothY - centerY;
-    motion.leanX = Shape(leanX, DEAD_LEAN_X, FULL_LEAN_X);
-    motion.leanY = Shape(leanY, DEAD_LEAN_Y, FULL_LEAN_Y);
+    if (smoothStyle) {
+        // The direction of the lean counts, not how far it goes
+        const float x = leanX / SMOOTH_DEAD_X, y = leanY / SMOOTH_DEAD_Y;
+        const float size = std::sqrt(x * x + y * y);
+        const float t = std::clamp((size - 1.0f) / (SMOOTH_FULL - 1.0f), 0.0f, 1.0f);
+        const float speed = t * t * (3.0f - 2.0f * t);
+        motion.leanX = size > 1.0f ? x / size * speed : 0.0f;
+        motion.leanY = size > 1.0f ? y / size * speed : 0.0f;
+    } else {
+        motion.leanX = Shape(leanX, DEAD_LEAN_X, FULL_LEAN_X);
+        motion.leanY = Shape(leanY, DEAD_LEAN_Y, FULL_LEAN_Y);
+    }
     // One foot is off the board: the player is stepping off or on again, not leaning
     if (total < ONE_FOOT_SHARE * centerRefTotal) motion.leanX = motion.leanY = 0.0f;
     else if (motion.leanX == 0.0f && motion.leanY == 0.0f) {
@@ -127,9 +152,19 @@ void BoardUpdate(const double (&kg)[BOARD_SENSORS], float seconds) {
     }
 
     // Right-handed: turning right and looking down are both negative
-    const float yawSpeed = (flipX ? 1.0f : -1.0f) * motion.leanX * TURNS_PER_SECOND * strength;
-    const float target   = (flipY ? 1.0f : -1.0f) * motion.leanY * MAX_TILT * strength;
-    const float step = std::clamp(target - pitch, -TILT_PER_SECOND * seconds, TILT_PER_SECOND * seconds);
+    const float signX = flipX ? 1.0f : -1.0f, signY = flipY ? 1.0f : -1.0f;
+    float yawSpeed, step;
+    if (smoothStyle) {
+        const float ease = 1.0f - std::exp(-seconds / SMOOTH_EASE_SECONDS);
+        speedX += (motion.leanX - speedX) * ease;
+        speedY += (motion.leanY - speedY) * ease;
+        yawSpeed = signX * speedX * SMOOTH_SPEED * strength;
+        step = std::clamp(pitch + signY * speedY * SMOOTH_SPEED * strength * seconds, -SMOOTH_MAX_TILT, SMOOTH_MAX_TILT) - pitch;
+    } else {
+        yawSpeed = signX * motion.leanX * TURNS_PER_SECOND * strength;
+        const float target = signY * motion.leanY * MAX_TILT * strength;
+        step = std::clamp(target - pitch, -TILT_PER_SECOND * seconds, TILT_PER_SECOND * seconds);
+    }
     yaw += yawSpeed * seconds;
     pitch += step;
     WriteMotion(seconds > 0.0f ? step / seconds : 0.0f, yawSpeed);

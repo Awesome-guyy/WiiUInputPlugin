@@ -52,6 +52,7 @@ WUPS_USE_STORAGE("WiiUInputPlugin");
 #define BOARD_CONFIG_ID   "boardmode"
 #define BOARDFLIP_CONFIG_ID "boardflip"
 #define BOARDSTRENGTH_CONFIG_ID "boardstrength"
+#define BOARDSTYLE_CONFIG_ID "boardstyle"
 
 #define PLUGIN_FOLDER "fs:/vol/external01/WiiUInputPlugin"
 #define LAYOUT_FOLDER PLUGIN_FOLDER "/Layouts/"
@@ -75,6 +76,7 @@ static int  gcMode = MODE_OFF;        // GameCube controllers on the USB adapter
 static int  boardMode = 0;            // Balance Board, see BoardMode
 static int  boardFlip = 0;            // 1 = flip left/right, 2 = flip up/down, 3 = both
 static int  boardStrength = 100;      // in percent
+static int  boardStyle = 0;           // 0 = leaning further does more, 1 = smooth, same speed in every direction
 static int  boardEmpty[4] = {};       // what each sensor reads on an empty board, in 10 g, all 0 = not known
 static int  gpSlot = 1;               // controller slot the GamePad takes over, from 1
 static std::string layoutFile;        // file name inside LAYOUT_FOLDER, empty = built-in
@@ -1077,7 +1079,7 @@ static void SaveBoardLog() {
     if (!file) return;
     auto seconds = [](OSTime time) { return (double) OSTicksToMilliseconds(time - gameStartTime) / 1000.0; };
 
-    fprintf(file, "Balance Board log, game %08X\n%s\nflip: %d, strength: %d%%\n", (unsigned) titleId, BoardStatus().c_str(), boardFlip, boardStrength);
+    fprintf(file, "Balance Board log, game %08X\n%s\nflip: %d, strength: %d%%, style: %d\n", (unsigned) titleId, BoardStatus().c_str(), boardFlip, boardStrength, boardStyle);
     fprintf(file, "empty board: %.2f %.2f %.2f %.2f (known: %d)\n", boardOffsets.offset[0], boardOffsets.offset[1],
             boardOffsets.offset[2], boardOffsets.offset[3], boardOffsets.known);
     if (kpadReady) fprintf(file, "boards allowed: %d\n", (int) WPADIsEnabledWBC());
@@ -1153,6 +1155,11 @@ static const WUPSConfigItemMultipleValues::ValuePair kBoardFlipValues[] = {
     {1, "Flip left/right"},
     {2, "Flip up/down"},
     {3, "Flip both"},
+};
+
+static const WUPSConfigItemMultipleValues::ValuePair kBoardStyleValues[] = {
+    {0, "Lean more = faster"},
+    {1, "Smooth"},
 };
 
 static const WUPSConfigItemMultipleValues::ValuePair kBoardStrengthValues[] = {
@@ -1244,6 +1251,7 @@ void boardItemChanged(ConfigItemMultipleValues *item, uint32_t newValue) {
     const std::string_view id = item->identifier;
     if (id == BOARD_CONFIG_ID)         boardMode = (int) newValue;
     if (id == BOARDFLIP_CONFIG_ID)     boardFlip = (int) newValue;
+    if (id == BOARDSTYLE_CONFIG_ID)    boardStyle = (int) newValue;
     if (id == BOARDSTRENGTH_CONFIG_ID) boardStrength = (int) newValue;
     WUPSStorageAPI::Store(item->identifier, (int) newValue);
 }
@@ -1337,6 +1345,11 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
                 (int32_t) BOARD_OFF, (int32_t) boardMode,
                 kBoardModeValues, &boardItemChanged); });
 
+        add("Board style", [&] { return WUPSConfigItemMultipleValues::CreateFromValue(
+                BOARDSTYLE_CONFIG_ID, "Balance Board style",
+                0, (int32_t) boardStyle,
+                kBoardStyleValues, &boardItemChanged); });
+
         add("Board strength", [&] { return WUPSConfigItemMultipleValues::CreateFromValue(
                 BOARDSTRENGTH_CONFIG_ID, "Balance Board strength",
                 100, (int32_t) boardStrength,
@@ -1378,6 +1391,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 static void ApplyBoardSettings() {
     BoardSetFlip(boardFlip & 1, boardFlip & 2);
     BoardSetStrength((float) boardStrength / 100.0f);
+    BoardSetSmooth(boardStyle == 1);
 }
 
 static const char *const kBoardEmptyIds[BOARD_SENSORS] = {"boardempty0", "boardempty1", "boardempty2", "boardempty3"};
@@ -1438,6 +1452,8 @@ INITIALIZE_PLUGIN() {
     FixMode(boardFlip, kBoardFlipValues, 0);
     WUPSStorageAPI::GetOrStoreDefault(BOARDSTRENGTH_CONFIG_ID, boardStrength, 100);
     FixMode(boardStrength, kBoardStrengthValues, 100);
+    WUPSStorageAPI::GetOrStoreDefault(BOARDSTYLE_CONFIG_ID, boardStyle, 0);
+    FixMode(boardStyle, kBoardStyleValues, 0);
     for (int i = 0; i < BOARD_SENSORS; ++i) {
         WUPSStorageAPI::GetOrStoreDefault(kBoardEmptyIds[i], boardEmpty[i], 0);
         boardOffsets.offset[i] = boardEmpty[i] / 100.0;

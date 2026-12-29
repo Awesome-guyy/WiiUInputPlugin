@@ -2,6 +2,8 @@
 // Turns the weight on a Wii Balance Board into motion data for the GamePad. Only maths, no system functions.
 //   Leaning left/right turns like turning around with the GamePad, for as long as you lean.
 //   Leaning forward/back tilts the GamePad, standing straight brings it back.
+// In the smooth style, a lean in any direction moves the view that way at the same speed, like a stick that is
+// either pushed or not. The view stays where it is when standing straight.
 #include <cstdint>
 
 enum BoardSensor { BOARD_TOP_RIGHT, BOARD_BOTTOM_RIGHT, BOARD_TOP_LEFT, BOARD_BOTTOM_LEFT, BOARD_SENSORS };
@@ -21,6 +23,7 @@ struct BoardMotion {
 
 void BoardReset();
 void BoardSetFlip(bool leftRight, bool forwardBack);
+void BoardSetSmooth(bool smooth);
 void BoardSetStrength(float factor);         // 1 = normal
 void BoardUpdate(const double (&kg)[BOARD_SENSORS], float seconds);     // seconds since the last update
 BoardMotion BoardGet();

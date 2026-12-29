@@ -68,6 +68,10 @@ Set **GamePad as** in the plugin settings. It is off by default.
 # Using a Wii Balance Board (debug)
 Set **Balance Board** to Gyro in the plugin settings. Turn the board on and leave it empty for a second, so that the plugin can measure it. Then step on it, stand still for a second and lean: left and right turn, forward and back look down and up. If a direction is the wrong way round, change **Balance Board direction**. **Balance Board strength** changes how far a lean goes.
 
+**Balance Board style** is one of these:
+- **Lean more = faster**: leaning further turns faster, and looks further up or down. Standing straight levels the view.
+- **Smooth**: leaning in any direction moves the view that way at the same speed. The view stays where it is when you stand straight. To level it, step off and on again.
+
 This is a test version. It saves `sd:/WiiUInputPlugin/board-log.txt` when you open the plugin settings in a game. **That file contains your weight.**
 
 # Using GameCube controllers (experimental)
