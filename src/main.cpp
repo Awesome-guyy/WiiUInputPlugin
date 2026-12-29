@@ -1,4 +1,5 @@
 #include <wups.h>
+#include <wups/config/WUPSConfigCategory.h>
 #include <wups/config/WUPSConfigItemBoolean.h>
 #include <wups/config/WUPSConfigItemIntegerRange.h>
 #include <wups/config/WUPSConfigItemMultipleValues.h>
@@ -33,7 +34,7 @@
 
 WUPS_PLUGIN_NAME("WiiUInputPlugin");
 WUPS_PLUGIN_DESCRIPTION("Use a Classic, Nunchuk, GamePad or GameCube controller as another controller. Based on gamepadtopro by capitalistspz");
-WUPS_PLUGIN_VERSION("v1.5.1");
+WUPS_PLUGIN_VERSION("v1.5.2");
 WUPS_PLUGIN_AUTHOR("awesome, capitalistspz");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -48,6 +49,7 @@ WUPS_USE_STORAGE("WiiUInputPlugin");
 #define GPSLOT_CONFIG_ID  "gpslot"
 #define PROMODE_CONFIG_ID "promode"
 #define GCMODE_CONFIG_ID  "gcmode"
+#define LOGS_CONFIG_ID    "logs"
 
 #define PLUGIN_FOLDER "fs:/vol/external01/WiiUInputPlugin"
 #define LAYOUT_FOLDER PLUGIN_FOLDER "/Layouts/"
@@ -66,6 +68,7 @@ static int  proMode = MODE_OFF;       // Pro Controller
 static int  gpMode = MODE_OFF;        // GamePad
 static int  gcMode = MODE_OFF;        // GameCube controllers on the USB adapter
 static int  gpSlot = 1;               // controller slot the GamePad takes over, from 1
+static bool saveLogs = false;         // write the logs to the SD card?
 static std::string layoutFile;        // file name inside LAYOUT_FOLDER, empty = built-in
 
 static int layoutResult = 0;          // what LayoutLoad returned last
@@ -639,7 +642,6 @@ static std::string GcProblem() {
 }
 
 static void SaveGcLog() {
-    mkdir(PLUGIN_FOLDER, 0777);
     const std::string problem = GcProblem();
     std::string probes;     // -1 = no real controller in that slot
     for (int chan = 0; chan < GC_PORTS && kpadReady; ++chan) {
@@ -807,7 +809,6 @@ static std::string SourceStatus() {
 
 static void SaveGyroLog() {
     if (gyroLogCount == 0) return;
-    mkdir(PLUGIN_FOLDER, 0777);
     FILE *file = fopen(GYRO_LOG_FILE, "w");
     if (!file) return;
     fprintf(file, "WiiUInputPlugin gyro log, game %08X\n%s\n", (unsigned) titleId, SourceStatus().c_str());
@@ -820,7 +821,22 @@ static void SaveGyroLog() {
     fclose(file);
 }
 
+// The logs are always kept in memory, so they also cover what happened before this setting was switched on.
+// They are only written to the SD card when the plugin settings are opened in a game.
+static void SaveLogs() {
+    if (!IsGame(titleId)) return;
+    mkdir(PLUGIN_FOLDER, 0777);
+    CtlSave(CTL_LOG_FILE, "plugin on: " + std::to_string(pluginEnabled) + ", modes: classic " + std::to_string(ccMode)
+            + ", nunchuk " + std::to_string(ncMode) + ", pro " + std::to_string(proMode) + ", gamepad " + std::to_string(gpMode)
+            + ", gamecube " + std::to_string(gcMode) + "\ncontroller library: " + LibraryRange()
+            + "\nbutton mode: " + (!kpadReady ? "unknown" : LooseButtons(0) ? "loose" : "tight"));
+    if (gcMode != MODE_OFF) SaveGcLog();
+    if (proMode == MODE_GAMEPAD || ncMode == MODE_GAMEPAD) SaveGyroLog();
+}
+
 // ---- Config menu ----
+
+static bool logsOnAtOpen = false;       // were the logs already saved when the menu opened?
 
 static const WUPSConfigItemMultipleValues::ValuePair kModeValues[] = {
     {MODE_OFF,      "None"},
@@ -899,6 +915,11 @@ void boolItemChanged(ConfigItemBoolean *item, bool newValue) {
     }
 }
 
+void logsItemChanged(ConfigItemBoolean *item, bool newValue) {
+    saveLogs = newValue;
+    WUPSStorageAPI::Store(item->identifier, newValue);
+}
+
 void layoutItemChanged(ConfigItemMultipleValues *item, uint32_t newValue) {
     if (newValue >= layoutChoices.size()) return;
     layoutFile = layoutChoices[newValue];   // loaded when the menu closes
@@ -957,13 +978,9 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 
     try {
         // At the top, so that it can't be overlooked
-        if (IsGame(titleId)) {
-            mkdir(PLUGIN_FOLDER, 0777);
-            CtlSave(CTL_LOG_FILE, "plugin on: " + std::to_string(pluginEnabled) + ", modes: classic " + std::to_string(ccMode)
-                    + ", nunchuk " + std::to_string(ncMode) + ", pro " + std::to_string(proMode) + ", gamepad " + std::to_string(gpMode)
-                    + ", gamecube " + std::to_string(gcMode) + "\ncontroller library: " + LibraryRange()
-                    + "\nbutton mode: " + (!kpadReady ? "unknown" : LooseButtons(0) ? "loose" : "tight"));
-        }
+        if (saveLogs) SaveLogs();
+        logsOnAtOpen = saveLogs;
+
         if (gcMode != MODE_OFF) {
             if (!IsGame(titleId)) {
                 add("Status", [&] { return WUPSConfigItemStub::Create("GC adapter: start a game first"); });
@@ -971,12 +988,10 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
                 const std::string problem = GcProblem();
                 if (!UsesGcAdapter(titleId)) add("Status", [&] { return WUPSConfigItemStub::Create(GcStatus()); });
                 if (!problem.empty()) add("Status", [&] { return WUPSConfigItemStub::Create(problem); });
-                SaveGcLog();
             }
         }
         if (proMode == MODE_GAMEPAD || ncMode == MODE_GAMEPAD) {
             add("Status", [&] { return WUPSConfigItemStub::Create(SourceStatus()); });
-            SaveGyroLog();
         }
 
         add("WiiUInputPlugin", [&] { return WUPSConfigItemBoolean::Create(ENABLE_CONFIG_ID, "WiiUInputPlugin",
@@ -1033,6 +1048,14 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
         } else if (layoutResult > 0) {
             add("Status", [&] { return WUPSConfigItemStub::Create("Layout lines skipped (mistakes): " + std::to_string(layoutResult)); });
         }
+        add("Debug", [&] {
+            WUPSConfigCategory debug = WUPSConfigCategory::Create("Debug");
+            debug.add(WUPSConfigItemBoolean::Create(LOGS_CONFIG_ID, "Save logs to the SD card",
+                                                    false, saveLogs, &logsItemChanged));
+            debug.add(WUPSConfigItemStub::Create("Logs are saved when you open these settings in a game"));
+            debug.add(WUPSConfigItemStub::Create("Folder: sd:/WiiUInputPlugin"));
+            return debug;
+        });
     } catch (std::exception &e) {
         return WUPSCONFIG_API_CALLBACK_RESULT_ERROR;
     }
@@ -1041,6 +1064,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
 }
 
 void ConfigMenuClosedCallback() {
+    if (saveLogs && !logsOnAtOpen) SaveLogs();      // just switched on, so don't make the player open the menu again
     WUPSStorageAPI::SaveStorage();
     LoadLayout();   // also picks up edits to the file
 
@@ -1068,6 +1092,7 @@ INITIALIZE_PLUGIN() {
     WUPSStorageAPI::GetOrStoreDefault(PROMODE_CONFIG_ID, proMode, (int) MODE_OFF);
     WUPSStorageAPI::GetOrStoreDefault(GPMODE_CONFIG_ID, gpMode, (int) MODE_OFF);
     WUPSStorageAPI::GetOrStoreDefault(GCMODE_CONFIG_ID, gcMode, (int) MODE_OFF);
+    WUPSStorageAPI::GetOrStoreDefault(LOGS_CONFIG_ID, saveLogs, false);
     WUPSStorageAPI::GetOrStoreDefault(GPSLOT_CONFIG_ID, gpSlot, 1);
     gpSlot = std::clamp(gpSlot, 1, 7);
 

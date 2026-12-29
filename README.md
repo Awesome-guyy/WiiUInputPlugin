@@ -54,7 +54,7 @@ Open the Aroma plugin settings (L + D-pad Down + Minus on the GamePad) to choose
 
 Plus, Minus and HOME stay the same on the other controllers.
 
-Pro Controller mode also works in games that normally disconnect Wii Remotes, like The Wind Waker HD. If a controller doesn't work in a game, open the plugin settings while still in the game and add `sd:/WiiUInputPlugin/controller-log.txt` to your bug report.
+Pro Controller mode also works in games that normally disconnect Wii Remotes, like The Wind Waker HD.
 
 # Using the GamePad as another controller
 Set **GamePad as** in the plugin settings. It is off by default.
@@ -74,7 +74,6 @@ You need a GameCube controller adapter for the Wii U. If it has a switch, set it
 - Don't touch the sticks while plugging in the controller, that position becomes the middle.
 - It only works in games, not in the Wii U Menu. Pro Controller mode only works in games that support the Pro Controller.
 - In Super Smash Bros. the plugin leaves the adapter alone, as the game supports it by itself.
-- If it doesn't work in a game, press a few buttons, open the plugin settings while still in the game and add `sd:/WiiUInputPlugin/gc-adapter-log.txt` to your bug report.
 
 # Using another controller as the GamePad (very experimental)
 Set **Pro Controller as** or **Wii Remote + Nunchuk as** to **GamePad (experimental)**. This is new and only tested in Splatoon so far, where buttons, sticks and gyro work. It may not work at all in other games.
@@ -87,14 +86,17 @@ Set **Pro Controller as** or **Wii Remote + Nunchuk as** to **GamePad (experimen
 - There is no rumble, and no right stick on the Wii Remote + Nunchuk.
 - The Wii Remote + Nunchuk uses the same buttons as in Pro Controller mode by default. `Layouts/Splatoon.ini` has buttons made for Splatoon.
 
-## Gyro log
-The top line of the plugin settings shows whether a controller is connected and whether its gyro works. If the gyro doesn't work in a game:
+The top line of the plugin settings shows whether a controller is connected and whether its gyro works.
 
-1. Play for about 15 seconds with the Wii Remote + Nunchuk connected.
-2. Open the plugin settings while still in the game. This saves `sd:/WiiUInputPlugin/gyro-log.txt` (only if a Wii Remote was used as the GamePad).
-3. Add that file to your bug report. It lists what happened while the gyro was starting and the ID of the game, nothing personal.
+# Reporting a problem
+The plugin can save logs that show what went wrong. This is off by default, so that it doesn't write to your SD card without need.
 
-The file is replaced each time.
+1. In the plugin settings, open **Debug** and turn on **Save logs to the SD card**.
+2. Start the game and make the problem happen again. If a gyro is involved, play for at least 15 seconds.
+3. Open the plugin settings while still in the game. This saves the logs.
+4. Add the `.txt` files from `sd:/WiiUInputPlugin/` to your bug report: `controller-log.txt`, and `gc-adapter-log.txt` or `gyro-log.txt` if they are there.
+
+The logs list the ID of the game, your plugin settings and what the controllers did, nothing personal. They are replaced each time, so copy them before you start another game. You can turn the setting off again afterwards.
 
 # Custom button layouts
 Layouts are `.ini` text files in `sd:/WiiUInputPlugin/Layouts/`. Copy [`Example.ini`](Layouts/Example.ini), which lists every button, then choose your file under **Button layout** in the plugin settings.
