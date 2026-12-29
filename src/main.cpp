@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "board.h"
 #include "controllerlog.h"
 #include "gcadapter.h"
 #include "layout.h"
@@ -33,7 +34,7 @@
 
 WUPS_PLUGIN_NAME("WiiUInputPlugin");
 WUPS_PLUGIN_DESCRIPTION("Use a Classic, Nunchuk, GamePad or GameCube controller as another controller. Based on gamepadtopro by capitalistspz");
-WUPS_PLUGIN_VERSION("v1.5.1");
+WUPS_PLUGIN_VERSION("v1.6.0-debug");
 WUPS_PLUGIN_AUTHOR("awesome, capitalistspz");
 WUPS_PLUGIN_LICENSE("MIT");
 
@@ -48,15 +49,20 @@ WUPS_USE_STORAGE("WiiUInputPlugin");
 #define GPSLOT_CONFIG_ID  "gpslot"
 #define PROMODE_CONFIG_ID "promode"
 #define GCMODE_CONFIG_ID  "gcmode"
+#define BOARD_CONFIG_ID   "boardmode"
+#define BOARDFLIP_CONFIG_ID "boardflip"
 
 #define PLUGIN_FOLDER "fs:/vol/external01/WiiUInputPlugin"
 #define LAYOUT_FOLDER PLUGIN_FOLDER "/Layouts/"
 #define GYRO_LOG_FILE PLUGIN_FOLDER "/gyro-log.txt"
 #define CTL_LOG_FILE  PLUGIN_FOLDER "/controller-log.txt"
+#define BOARD_LOG_FILE PLUGIN_FOLDER "/board-log.txt"
 #define GC_LOG_FILE   PLUGIN_FOLDER "/gc-adapter-log.txt"
 
 // What a controller acts as. Not every controller offers every mode, see the lists for the config menu.
 enum Mode { MODE_OFF = 0, MODE_SIDEWAYS = 1, MODE_PRO = 2, MODE_CLASSIC = 3, MODE_GAMEPAD = 4 };
+
+enum BoardMode { BOARD_OFF = 0, BOARD_GYRO = 1 };
 
 // Settings (saved between sessions)
 static bool pluginEnabled = true;
@@ -65,6 +71,8 @@ static int  ncMode = MODE_SIDEWAYS;   // Wii Remote + Nunchuk
 static int  proMode = MODE_OFF;       // Pro Controller
 static int  gpMode = MODE_OFF;        // GamePad
 static int  gcMode = MODE_OFF;        // GameCube controllers on the USB adapter
+static int  boardMode = 0;            // Balance Board, see BoardMode
+static int  boardFlip = 0;            // 1 = flip left/right, 2 = flip up/down, 3 = both
 static int  gpSlot = 1;               // controller slot the GamePad takes over, from 1
 static std::string layoutFile;        // file name inside LAYOUT_FOLDER, empty = built-in
 
@@ -126,6 +134,9 @@ struct GyroEvent {
 };
 static GyroEvent gyroLog[160];
 static std::atomic<uint32_t> gyroLogCount = 0;       // when full, new events are dropped: the start is what matters
+
+// Starts the controller library if the game doesn't do it. Runs in the game's GamePad reads.
+static void StartLibrary();
 
 static void LogGyro(const char *what, int value) {
     const uint32_t i = gyroLogCount.fetch_add(1);       // the library's callback runs on another thread
@@ -199,6 +210,9 @@ static bool IsGamepadChan(int chan) {
 // The original function, needed before the hook further down
 extern WPADError (*real_WPADProbe)(WPADChan, WPADExtensionType *) __attribute__((section(".data")));
 
+extern WPADError (*real_WPADSetDataFormat)(WPADChan, WPADDataFormat) __attribute__((section(".data")));
+extern void (*real_WPADRead)(WPADChan, void *) __attribute__((section(".data")));
+extern int32_t (*real_KPADReadEx)(KPADChan, KPADStatus *, uint32_t, KPADError *) __attribute__((section(".data")));
 extern WPADDataFormat (*real_WPADGetDataFormat)(WPADChan) __attribute__((section(".data")));
 
 static bool HasRealController(int chan) {
@@ -214,6 +228,12 @@ static bool IsGcChan(int chan) {
     return GcRead(chan, unused) && !IsGamepadChan(chan) && !HasRealController(chan);
 }
 
+// The Balance Board is always hidden from the game while the plugin uses it
+static int boardChan = -1;              // its channel, -1 = not connected
+
+static bool BoardEnabled() { return pluginEnabled && boardMode != BOARD_OFF && IsGame(titleId); }
+static bool IsBoardChan(int chan) { return chan >= 0 && chan == boardChan && BoardEnabled(); }
+
 // Games without Wii Remote support (like The Wind Waker HD) can switch remotes off, and then the console
 // disconnects them. That must not happen while remotes act as a controller such a game does support.
 static bool remotesOff = false;         // did the game switch them off?
@@ -222,7 +242,8 @@ static bool remotesKeptOn = false;      // did the plugin ignore that?
 extern void (*real_WPADEnableWiiRemote)(BOOL) __attribute__((section(".data")));
 
 static bool NeedsRemotes() {
-    return pluginEnabled && IsGame(titleId) && (ccMode == MODE_PRO || ncMode == MODE_PRO || ncMode == MODE_GAMEPAD);
+    return pluginEnabled && IsGame(titleId) && (ccMode == MODE_PRO || ncMode == MODE_PRO || ncMode == MODE_GAMEPAD
+                                                || boardMode != BOARD_OFF);
 }
 
 // Applies changed settings while a game is running
@@ -820,6 +841,285 @@ static void SaveGyroLog() {
     fclose(file);
 }
 
+// ---- Balance Board ----
+
+struct BoardSample {
+    OSTime time;
+    float kg[BOARD_SENSORS];
+    uint16_t raw[BOARD_SENSORS];
+    float leanX, leanY, pitch, yaw;
+    char source;                        // where the weight came from: K = KPAD, W = WBCRead, R = raw values, - = nowhere
+    int16_t kpadError, calibration, wbcResult;
+    int8_t temperature;
+    uint8_t battery;
+};
+static BoardSample boardSamples[600];   // the newest ones, 5 per second
+static uint32_t boardSampleCount = 0;
+
+struct BoardEvent {
+    OSTime time;
+    const char *what;
+    int value;
+};
+static BoardEvent boardEvents[100];
+static std::atomic<uint32_t> boardEventCount = 0;
+
+static OSTime boardFoundTime = 0, boardUpdateTime = 0, boardSampleTime = 0;
+static int boardLastProbe[7];
+static int boardLastFormat = -1;
+static bool boardWoken = false, boardFormatSet = false;
+static BoardRawScale boardScale;
+static GyroCheck gyroCheck;
+static VPADStatus boardRealPad = {};    // the real GamePad's newest sample, for the log
+static OSTime boardRealPadTime = 0;
+
+static void LogBoard(const char *what, int value) {
+    const uint32_t i = boardEventCount.fetch_add(1);    // also called by the library's callback
+    if (i < std::size(boardEvents)) boardEvents[i] = {OSGetSystemTime(), what, value};
+}
+
+static bool BoardWanted() {
+    return BoardEnabled() && ShouldConvert() && !GamepadConverted();
+}
+
+// Most games never allow Balance Boards, so the library would turn it away
+static void AllowBoard() {
+    if (!BoardEnabled() || WPADIsEnabledWBC()) return;
+    // wut declares it without a parameter, but the similar functions for other controllers have one.
+    // If this one doesn't, it is ignored.
+    ((void (*)(BOOL)) WPADEnableWBC)(TRUE);
+    LogBoard("allowed Balance Boards, now", WPADIsEnabledWBC());
+}
+
+static void BoardCommandDone(WPADChan, WPADError status) {
+    LogBoard("switch-on command done, result", status);
+}
+
+static void ForgetBoard() {
+    boardChan = -1;
+    boardLastFormat = -1;
+    boardWoken = boardFormatSet = false;
+    boardScale = {};
+    for (int &probe : boardLastProbe) probe = -999;
+    BoardReset();
+}
+
+static void FindBoard() {
+    int found = -1;
+    for (int chan = 0; chan < 7; ++chan) {
+        WPADExtensionType ext = WPAD_EXT_DEV_NOT_FOUND;
+        const int result = real_WPADProbe((WPADChan) chan, &ext);
+        if (result == WPAD_ERROR_NOT_READY) {
+            if (chan == boardChan) found = chan;        // only busy for a moment
+            continue;
+        }
+        const int shown = result == 0 ? (int) ext : result;
+        if (shown != boardLastProbe[chan]) {
+            boardLastProbe[chan] = shown;
+            LogBoard("controller slot changed (slot * 1000 + type, -1 = empty)", chan * 1000 + shown);
+        }
+        if (result == 0 && ext == WPAD_EXT_BALANCE_BOARD && found < 0) found = chan;
+    }
+    if (found == boardChan) return;
+    ForgetBoard();
+    boardChan = found;
+    boardFoundTime = OSGetSystemTime();
+    LogBoard(found >= 0 ? "Balance Board found, channel" : "Balance Board gone", found);
+}
+
+static bool UsableWeights(const double (&kg)[BOARD_SENSORS]) {
+    bool any = false;
+    for (double value : kg) {
+        if (!std::isfinite(value) || std::fabs(value) > 300.0) return false;
+        any |= value != 0.0;
+    }
+    return any;
+}
+
+// Reads the board and turns it into motion data
+static void UpdateBoard() {
+    static std::atomic_flag busy = ATOMIC_FLAG_INIT;    // the game may read the GamePad from several threads
+    if (busy.test_and_set()) return;
+
+    StartLibrary();
+    if (kpadReady) {
+        AllowBoard();
+        FindBoard();
+    }
+
+    WPADExtensionType ext;
+    const OSTime now = OSGetSystemTime();
+    if (boardChan >= 0 && real_WPADProbe((WPADChan) boardChan, &ext) == 0 && ext == WPAD_EXT_BALANCE_BOARD) {
+        const WPADChan chan = (WPADChan) boardChan;
+        const int format = real_WPADGetDataFormat(chan);
+        if (format != boardLastFormat) LogBoard("data format", format);
+        boardLastFormat = format;
+
+        BoardSample sample = {};
+        sample.time = now;
+        sample.source = '-';
+        double kg[BOARD_SENSORS] = {};
+
+        // Way 1: the library's own weights
+        static KPADStatus samples[16];                  // too big for some games' stacks
+        KPADError error = KPAD_ERROR_OK;
+        const int32_t n = real_KPADReadEx((KPADChan) chan, samples, std::size(samples), &error);
+        static double kpadKg[BOARD_SENSORS];
+        static int kpadResult, kpadCalibration;
+        if (n > 0 && samples[0].extensionType == WPAD_EXT_BALANCE_BOARD) {
+            memcpy(kpadKg, samples[0].balance.weights, sizeof(kpadKg));
+            kpadResult = samples[0].balance.error;
+            kpadCalibration = samples[0].balance.calibration;
+        } else if (n > 0) {
+            kpadResult = -100 - samples[0].extensionType;
+        } else if (error != KPAD_ERROR_NO_SAMPLES) {
+            kpadResult = -10 + error;
+        }
+
+        // Ways 2 and 3: WBCRead and the raw values
+        double wbcKg[BOARD_SENSORS] = {}, rawKg[BOARD_SENSORS] = {};
+        int wbcResult = -999;
+        bool rawUsable = false;
+        if (format == WPAD_FMT_BALANCE_BOARD) {
+            alignas(32) static union {
+                WPADStatusBalanceBoard status;
+                uint8_t space[256];
+            } buffer;
+            real_WPADRead(chan, &buffer);
+            if (buffer.status.core.extensionType == WPAD_EXT_BALANCE_BOARD) {
+                memcpy(sample.raw, buffer.status.pressure, sizeof(sample.raw));
+                sample.temperature = buffer.status.temperature;
+                sample.battery = buffer.status.battery;
+                rawUsable = boardScale.Convert(sample.raw, rawKg);
+                if (rawUsable) wbcResult = WBCRead(&buffer.status, wbcKg, BOARD_SENSORS);
+            }
+        }
+
+        if (kpadResult == 0 && UsableWeights(kpadKg)) {
+            memcpy(kg, kpadKg, sizeof(kg));
+            sample.source = 'K';
+        } else if (wbcResult >= 0 && UsableWeights(wbcKg)) {
+            memcpy(kg, wbcKg, sizeof(kg));
+            sample.source = 'W';
+        } else if (rawUsable) {
+            memcpy(kg, rawKg, sizeof(kg));
+            sample.source = 'R';
+        }
+
+        // If the board stays silent, help it once
+        if (sample.source == '-' && OSTicksToMilliseconds(now - boardFoundTime) > 3000) {
+            if (format != WPAD_FMT_BALANCE_BOARD && !boardFormatSet) {
+                boardFormatSet = true;
+                LogBoard("set the data format, result", real_WPADSetDataFormat(chan, WPAD_FMT_BALANCE_BOARD));
+            } else if (!boardWoken && OSTicksToMilliseconds(now - boardFoundTime) > 5000) {
+                boardWoken = true;
+                LogBoard("sent the switch-on command, result", WPADControlBLC(chan, WPAD_BALANCE_BOARD_CMD_ON, BoardCommandDone));
+            }
+        }
+
+        const float seconds = std::clamp((float) OSTicksToMilliseconds(now - boardUpdateTime) / 1000.0f, 0.0f, 0.1f);
+        if (seconds > 0.0f) {
+            BoardUpdate(kg, seconds);
+            boardUpdateTime = now;
+        }
+
+        if (OSTicksToMilliseconds(now - boardSampleTime) >= 200) {
+            boardSampleTime = now;
+            const BoardMotion m = BoardGet();
+            for (int i = 0; i < BOARD_SENSORS; ++i) sample.kg[i] = (float) kg[i];
+            sample.leanX = m.leanX;
+            sample.leanY = m.leanY;
+            sample.pitch = m.angle.x;
+            sample.yaw   = m.angle.y;
+            sample.kpadError   = (int16_t) kpadResult;
+            sample.calibration = (int16_t) kpadCalibration;
+            sample.wbcResult   = (int16_t) wbcResult;
+            boardSamples[boardSampleCount++ % std::size(boardSamples)] = sample;
+        }
+    }
+    busy.clear();
+}
+
+static BoardVec ToBoardVec(const VPADVec3D &v) { return {v.x, v.y, v.z}; }
+
+// Replaces the GamePad's motion data while someone stands on the board
+static void ApplyBoard(VPADStatus *buffers, int n) {
+    if (!source.hasMotion) {
+        const OSTime now = OSGetSystemTime();
+        const VPADStatus &v = buffers[0];
+        gyroCheck.Add(ToBoardVec(v.gyro), ToBoardVec(v.angle), ToBoardVec(v.direction.x), ToBoardVec(v.direction.y),
+                      ToBoardVec(v.direction.z), (float) OSTicksToMicroseconds(now - boardRealPadTime) / 1000000.0f);
+        boardRealPad = v;
+        boardRealPadTime = now;
+    }
+
+    const BoardMotion m = BoardGet();
+    if (boardChan < 0 || !m.active) return;
+
+    // Count each axis the way the real GamePad does, as far as that is known
+    auto sign = [](int axis) { return gyroCheck.GyroFactor(axis) < 0.0f ? -1.0f : 1.0f; };
+    auto angleSign = [&](int axis) { return gyroCheck.AngleFactor(axis) < 0.0f ? -sign(axis) : sign(axis); };
+    for (int i = 0; i < n; ++i) {
+        VPADStatus &v = buffers[i];
+        auto &motion = GamepadMotion(v);
+        motion.acc = {m.acc.x, m.acc.y, m.acc.z};
+        motion.magnitude = 1.0f;
+        motion.variation = 0.0f;
+        v.gyro  = {m.gyro.x * sign(0), m.gyro.y * sign(1), m.gyro.z * sign(2)};
+        v.angle = {m.angle.x * angleSign(0), m.angle.y * angleSign(1), m.angle.z * angleSign(2)};
+        v.direction.x = {m.axisX.x, m.axisX.y, m.axisX.z};
+        v.direction.y = {m.axisY.x, m.axisY.y, m.axisY.z};
+        v.direction.z = {m.axisZ.x, m.axisZ.y, m.axisZ.z};
+    }
+}
+
+static std::string BoardStatus() {
+    if (!pluginEnabled)      return "Board: plugin is off";
+    if (!IsGame(titleId))    return "Board: start a game first";
+    if (GamepadConverted())  return "Board: GamePad is set to another controller";
+    if (!kpadReady)          return "Board: waiting for the game";
+    if (boardChan < 0)       return "Board: not connected, press its power button";
+    if (boardSampleCount == 0 || boardSamples[(boardSampleCount - 1) % std::size(boardSamples)].source == '-') return "Board: connected, no weight data";
+    return BoardGet().active ? "Board: works" : "Board: connected, stand on it";
+}
+
+static void SaveBoardLog() {
+    mkdir(PLUGIN_FOLDER, 0777);
+    FILE *file = fopen(BOARD_LOG_FILE, "w");
+    if (!file) return;
+    auto seconds = [](OSTime time) { return (double) OSTicksToMilliseconds(time - gameStartTime) / 1000.0; };
+
+    fprintf(file, "Balance Board log, game %08X\n%s\nflip: %d\n", (unsigned) titleId, BoardStatus().c_str(), boardFlip);
+    if (kpadReady) fprintf(file, "boards allowed: %d\n", (int) WPADIsEnabledWBC());
+
+    const VPADStatus &v = boardRealPad;
+    const auto &motion = GamepadMotion(v);
+    fprintf(file, "\nReal GamePad\n");
+    fprintf(file, "gyro factor %.2f %.2f %.2f, angle factor %.2f %.2f %.2f (0 = not moved enough)\n",
+            gyroCheck.GyroFactor(0), gyroCheck.GyroFactor(1), gyroCheck.GyroFactor(2),
+            gyroCheck.AngleFactor(0), gyroCheck.AngleFactor(1), gyroCheck.AngleFactor(2));
+    fprintf(file, "acc %.2f %.2f %.2f, gyro %.3f %.3f %.3f, angle %.3f %.3f %.3f\n", motion.acc.x, motion.acc.y, motion.acc.z,
+            v.gyro.x, v.gyro.y, v.gyro.z, v.angle.x, v.angle.y, v.angle.z);
+    fprintf(file, "direction x %.2f %.2f %.2f, y %.2f %.2f %.2f, z %.2f %.2f %.2f\n",
+            v.direction.x.x, v.direction.x.y, v.direction.x.z, v.direction.y.x, v.direction.y.y, v.direction.y.z,
+            v.direction.z.x, v.direction.z.y, v.direction.z.z);
+
+    fprintf(file, "\nEvents\n");
+    for (uint32_t i = 0; i < std::min<uint32_t>(boardEventCount, std::size(boardEvents)); ++i) {
+        fprintf(file, "%.3f s  %s: %d\n", seconds(boardEvents[i].time), boardEvents[i].what, boardEvents[i].value);
+    }
+
+    fprintf(file, "\nWeight in kg and raw values: top right, bottom right, top left, bottom left\n");
+    const uint32_t kept = std::min<uint32_t>(boardSampleCount, std::size(boardSamples));
+    for (uint32_t i = boardSampleCount - kept; i < boardSampleCount; ++i) {
+        const BoardSample &b = boardSamples[i % std::size(boardSamples)];
+        fprintf(file, "%.1f s  %c %.1f %.1f %.1f %.1f  raw %u %u %u %u  lean %.2f %.2f  pitch %.3f yaw %.3f  kpad %d cal %d wbc %d temp %d bat %u\n",
+                seconds(b.time), b.source, b.kg[0], b.kg[1], b.kg[2], b.kg[3], b.raw[0], b.raw[1], b.raw[2], b.raw[3],
+                b.leanX, b.leanY, b.pitch, b.yaw, b.kpadError, b.calibration, b.wbcResult, b.temperature, b.battery);
+    }
+    fclose(file);
+}
+
 // ---- Config menu ----
 
 static const WUPSConfigItemMultipleValues::ValuePair kModeValues[] = {
@@ -853,8 +1153,20 @@ static const WUPSConfigItemMultipleValues::ValuePair kGamepadModeValues[] = {
     {MODE_CLASSIC,  "Classic Controller"},
 };
 
+static const WUPSConfigItemMultipleValues::ValuePair kBoardModeValues[] = {
+    {BOARD_OFF,  "None"},
+    {BOARD_GYRO, "Gyro (experimental)"},
+};
+
+static const WUPSConfigItemMultipleValues::ValuePair kBoardFlipValues[] = {
+    {0, "Normal"},
+    {1, "Flip left/right"},
+    {2, "Flip up/down"},
+    {3, "Flip both"},
+};
+
 template<size_t N>
-static void FixMode(int &mode, const WUPSConfigItemMultipleValues::ValuePair (&values)[N], Mode fallback) {
+static void FixMode(int &mode, const WUPSConfigItemMultipleValues::ValuePair (&values)[N], int fallback) {
     for (const auto &value : values) {
         if ((int) value.value == mode) return;
     }
@@ -932,6 +1244,12 @@ void gcModeItemChanged(ConfigItemMultipleValues *item, uint32_t newValue) {
     WUPSStorageAPI::Store(item->identifier, gcMode);
 }
 
+void boardItemChanged(ConfigItemMultipleValues *item, uint32_t newValue) {
+    if (std::string_view(BOARD_CONFIG_ID) == item->identifier) boardMode = (int) newValue;
+    else                                                       boardFlip = (int) newValue;
+    WUPSStorageAPI::Store(item->identifier, (int) newValue);
+}
+
 void slotItemChanged(ConfigItemIntegerRange *item, int newValue) {
     ForgetForcedFormats();
     gpSlot = newValue;
@@ -961,7 +1279,7 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
             mkdir(PLUGIN_FOLDER, 0777);
             CtlSave(CTL_LOG_FILE, "plugin on: " + std::to_string(pluginEnabled) + ", modes: classic " + std::to_string(ccMode)
                     + ", nunchuk " + std::to_string(ncMode) + ", pro " + std::to_string(proMode) + ", gamepad " + std::to_string(gpMode)
-                    + ", gamecube " + std::to_string(gcMode) + "\ncontroller library: " + LibraryRange()
+                    + ", gamecube " + std::to_string(gcMode) + ", board " + std::to_string(boardMode) + "\ncontroller library: " + LibraryRange()
                     + "\nbutton mode: " + (!kpadReady ? "unknown" : LooseButtons(0) ? "loose" : "tight"));
         }
         if (gcMode != MODE_OFF) {
@@ -973,6 +1291,10 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
                 if (!problem.empty()) add("Status", [&] { return WUPSConfigItemStub::Create(problem); });
                 SaveGcLog();
             }
+        }
+        if (boardMode != BOARD_OFF) {
+            add("Status", [&] { return WUPSConfigItemStub::Create(BoardStatus()); });
+            if (IsGame(titleId)) SaveBoardLog();
         }
         if (proMode == MODE_GAMEPAD || ncMode == MODE_GAMEPAD) {
             add("Status", [&] { return WUPSConfigItemStub::Create(SourceStatus()); });
@@ -1011,6 +1333,16 @@ WUPSConfigAPICallbackStatus ConfigMenuOpenedCallback(WUPSConfigCategoryHandle ro
                 GCMODE_CONFIG_ID, "GameCube controllers as",
                 (int32_t) MODE_OFF, (int32_t) gcMode,
                 kGcModeValues, &gcModeItemChanged); });
+
+        add("Balance Board", [&] { return WUPSConfigItemMultipleValues::CreateFromValue(
+                BOARD_CONFIG_ID, "Balance Board",
+                (int32_t) BOARD_OFF, (int32_t) boardMode,
+                kBoardModeValues, &boardItemChanged); });
+
+        add("Board direction", [&] { return WUPSConfigItemMultipleValues::CreateFromValue(
+                BOARDFLIP_CONFIG_ID, "Balance Board direction",
+                0, (int32_t) boardFlip,
+                kBoardFlipValues, &boardItemChanged); });
 
         FindLayouts();
         std::vector<WUPSConfigItemMultipleValues::ValuePair> layoutValues;
@@ -1056,6 +1388,8 @@ void ConfigMenuClosedCallback() {
     configMenuOpen = false;
     UpdateGcAdapter();
     UpdateRemotes();
+    ForgetBoard();
+    BoardSetFlip(boardFlip & 1, boardFlip & 2);
 }
 
 INITIALIZE_PLUGIN() {
@@ -1068,6 +1402,8 @@ INITIALIZE_PLUGIN() {
     WUPSStorageAPI::GetOrStoreDefault(PROMODE_CONFIG_ID, proMode, (int) MODE_OFF);
     WUPSStorageAPI::GetOrStoreDefault(GPMODE_CONFIG_ID, gpMode, (int) MODE_OFF);
     WUPSStorageAPI::GetOrStoreDefault(GCMODE_CONFIG_ID, gcMode, (int) MODE_OFF);
+    WUPSStorageAPI::GetOrStoreDefault(BOARD_CONFIG_ID, boardMode, (int) BOARD_OFF);
+    WUPSStorageAPI::GetOrStoreDefault(BOARDFLIP_CONFIG_ID, boardFlip, 0);
     WUPSStorageAPI::GetOrStoreDefault(GPSLOT_CONFIG_ID, gpSlot, 1);
     gpSlot = std::clamp(gpSlot, 1, 7);
 
@@ -1077,6 +1413,9 @@ INITIALIZE_PLUGIN() {
     FixMode(proMode, kProModeValues,     MODE_OFF);
     FixMode(gpMode,  kGamepadModeValues, MODE_OFF);
     FixMode(gcMode,  kGcModeValues,      MODE_OFF);
+    FixMode(boardMode, kBoardModeValues, BOARD_OFF);
+    FixMode(boardFlip, kBoardFlipValues, 0);
+    BoardSetFlip(boardFlip & 1, boardFlip & 2);
     WUPSStorageAPI::GetOrStoreDefault(LAYOUT_CONFIG_ID, layoutFile, std::string());
     WUPSStorageAPI::SaveStorage();
 
@@ -1094,6 +1433,11 @@ ON_APPLICATION_START() {
     CtlReset(IsGame(titleId) ? titleId : 0);
     remotesOff = remotesKeptOn = false;
     LibraryForget();
+    ForgetBoard();
+    boardEventCount = 0;
+    boardSampleCount = 0;
+    boardUpdateTime = boardSampleTime = boardRealPadTime = 0;
+    gyroCheck = {};
 
     source = {};
     sourceChan = -1;
@@ -1148,6 +1492,7 @@ DECL_FUNCTION(void, KPADInitEx, KPADUnifiedWpadStatus *buffer, uint32_t count) {
     real_KPADInitEx(buffer, count);
     CtlLibraryStarted();
     kpadReady = true;
+    AllowBoard();
 }
 
 DECL_FUNCTION(void, WPADEnableWiiRemote, BOOL enable) {
@@ -1162,7 +1507,8 @@ DECL_FUNCTION(void, WPADDisconnect, WPADChan chan) {
     WPADExtensionType ext = WPAD_EXT_DEV_NOT_FOUND;
     const int result = real_WPADProbe(chan, &ext);
     const bool isPro = result == 0 && ext == WPAD_EXT_PRO_CONTROLLER;
-    const bool ignore = remotesKeptOn && result != WPAD_ERROR_NO_CONTROLLER && !isPro;
+    const bool isBoard = IsBoardChan(chan) || (BoardEnabled() && result == 0 && ext == WPAD_EXT_BALANCE_BOARD);
+    const bool ignore = isBoard || (remotesKeptOn && result != WPAD_ERROR_NO_CONTROLLER && !isPro);
     CtlCall(ignore ? "WPADDisconnect (ignored): channel, probe result, extension" : "WPADDisconnect: channel, probe result, extension",
             chan, result, result == 0 ? (int) ext : CTL_NONE, __builtin_return_address(0));
     if (!ignore) real_WPADDisconnect(chan);
@@ -1193,11 +1539,13 @@ DECL_FUNCTION(void, KPADReset) {
 // Games use these to re-center the gyro
 DECL_FUNCTION(void, VPADSetGyroAngle, VPADChan chan, float ax, float ay, float az) {
     real_VPADSetGyroAngle(chan, ax, ay, az);
+    if (chan == VPAD_CHAN_0) BoardSetAngle(ax, ay);
     if (chan == VPAD_CHAN_0 && source.hasMotion && SourceWanted()) KPADSetMplsAngle((KPADChan) sourceChan, ax, ay, az);
 }
 
 DECL_FUNCTION(void, VPADSetGyroDirection, VPADChan chan, VPADDirection *dir) {
     real_VPADSetGyroDirection(chan, dir);
+    if (chan == VPAD_CHAN_0 && dir) BoardSetAngle(0.0f, atan2f(dir->z.x, dir->z.z) / 6.2831853f);
     if (chan == VPAD_CHAN_0 && dir && source.hasMotion && SourceWanted()) {
         KPADBase3D base;
         static_assert(sizeof(base) == sizeof(*dir));
@@ -1222,6 +1570,8 @@ DECL_FUNCTION(WPADError, WPADProbe, WPADChan chan, WPADExtensionType *outExtensi
         if (outExtensionType) *outExtensionType = ExtensionOf(gcMode);
         return (WPADError) 0;
     }
+
+    if (IsBoardChan(chan) && !LibraryContains(__builtin_return_address(0))) return WPAD_ERROR_NO_CONTROLLER;
 
     WPADError res = real_WPADProbe(chan, outExtensionType);
     WPADDataFormat unused;
@@ -1321,6 +1671,11 @@ DECL_FUNCTION(int32_t, KPADReadEx, KPADChan chan, KPADStatus *data, uint32_t siz
         return 0;
     }
 
+    if (IsBoardChan(chan)) {
+        if (err) *err = KPAD_ERROR_INVALID_CONTROLLER;
+        return 0;
+    }
+
     KPADError ownError = KPAD_ERROR_OK;
     if (!err) err = &ownError;
     int32_t n = real_KPADReadEx(chan, data, size, err);
@@ -1362,6 +1717,16 @@ DECL_FUNCTION(int32_t, KPADReadEx, KPADChan chan, KPADStatus *data, uint32_t siz
     return n;
 }
 
+static void StartLibrary() {
+    static std::atomic_flag busy = ATOMIC_FLAG_INIT;
+    if (kpadReady || !MsPassedSince(gameStartTime, KPAD_WAIT_MS) || busy.test_and_set()) return;
+    if (!kpadReady) {
+        KPADInit();
+        kpadReady = true;
+    }
+    busy.clear();
+}
+
 // Finds the controller that acts as the GamePad and reads its newest state into "source".
 // Leaves sourceChan at -1 if there is none.
 static void UpdateSource() {
@@ -1369,11 +1734,7 @@ static void UpdateSource() {
     static std::atomic_flag busy = ATOMIC_FLAG_INIT;
     if (busy.test_and_set()) return;
 
-    if (!kpadReady && MsPassedSince(gameStartTime, KPAD_WAIT_MS)) {
-        KPADInit();
-        kpadReady = true;
-    }
-
+    StartLibrary();
     if (kpadReady) {
         if (proMode == MODE_GAMEPAD && !WPADIsEnabledURC()) WPADEnableURCC(TRUE);
 
@@ -1502,6 +1863,8 @@ static void WriteIdleGamepad(VPADStatus &v) {
 // While the GamePad acts as another controller, the game must not see it as a GamePad too
 DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t count, VPADReadError *outError) {
     if (chan == VPAD_CHAN_0) CtlWatch();
+    const bool useBoard = chan == VPAD_CHAN_0 && buffers && count > 0 && BoardWanted();
+    if (useBoard) UpdateBoard();
     if (chan == VPAD_CHAN_0 && buffers && count > 0 && SourceWanted()) {
         UpdateSource();
         if (sourceChan >= 0) {
@@ -1513,6 +1876,7 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t co
                 error = VPAD_READ_SUCCESS;
             }
             if (n > 0) MergeSource(buffers, n);
+            if (n > 0 && useBoard) ApplyBoard(buffers, n);
             if (outError) *outError = error;
             return n;
         }
@@ -1526,6 +1890,7 @@ DECL_FUNCTION(int32_t, VPADRead, VPADChan chan, VPADStatus *buffers, uint32_t co
     }
 
     const int32_t n = real_VPADRead(chan, buffers, count, outError);
+    if (n > 0 && useBoard) ApplyBoard(buffers, n);
     // Track what is held in the config menu, so it is not seen as a new press once it closes
     if (configMenuOpen && chan == VPAD_CHAN_0 && buffers && n > 0) prevGamepadHold = GamepadHold(buffers[0]);
     return n;

@@ -65,6 +65,11 @@ Set **GamePad as** in the plugin settings. It is off by default.
 - As a Sideways Remote, tilting the GamePad works like tilting the remote (experimental).
 - Don't use the original gamepadtopro plugin at the same time.
 
+# Using a Wii Balance Board (debug)
+Set **Balance Board** to Gyro in the plugin settings. Step on it, stand still for a second, then lean: left and right turn, forward and back look down and up. If a direction is the wrong way round, change **Balance Board direction**.
+
+This is a test version. It saves `sd:/WiiUInputPlugin/board-log.txt` when you open the plugin settings in a game. **That file contains your weight.**
+
 # Using GameCube controllers (experimental)
 You need a GameCube controller adapter for the Wii U. If it has a switch, set it to Wii U mode. Set **GameCube controllers as** in the plugin settings, it is off by default.
 
